@@ -58,11 +58,23 @@ class OnvifPTZ:
     def connect(self) -> None:
         from onvif import ONVIFCamera  # import tardio: só precisa quando há câmera
         kw = {"wsdl_dir": self.wsdl_dir} if self.wsdl_dir else {}
-        try:   # adjust_time compensa relógio da câmera diferente do PC
-            self.cam = ONVIFCamera(self.host, self.port, self.user, self.password,
-                                   adjust_time=True, **kw)
-        except TypeError:
-            self.cam = ONVIFCamera(self.host, self.port, self.user, self.password, **kw)
+        last = None
+        for adjust in (False, True):   # sem ajuste primeiro: algumas câmeras dão fault em GetSystemDateAndTime
+            try:
+                self.cam = ONVIFCamera(self.host, self.port, self.user, self.password,
+                                       adjust_time=adjust, **kw)
+                break
+            except TypeError:           # versão antiga sem adjust_time
+                self.cam = ONVIFCamera(self.host, self.port, self.user, self.password, **kw)
+                break
+            except Exception as e:
+                last = e
+                log.warning("Conexão ONVIF falhou (adjust_time=%s): %s", adjust, e)
+        else:
+            raise RuntimeError(
+                f"Não consegui conectar ao ONVIF em {self.host}:{self.port}. Confira IP/porta "
+                f"(80, 8080, 2020, 8000), se o ONVIF está ativado, e usuário/senha ONVIF. "
+                f"Último erro: {last}")
         self.media = self.cam.create_media_service()
         self.ptz = self.cam.create_ptz_service()
         self.profiles = list(self.media.GetProfiles())
