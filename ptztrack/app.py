@@ -71,7 +71,8 @@ def run(args) -> int:
             return 2
         from .onvif_ptz import OnvifPTZ
         ptz = OnvifPTZ(args.host, args.port, args.user, args.password, args.profile,
-                       args.invert_pan, args.invert_tilt)
+                       args.invert_pan, args.invert_tilt,
+                       use_zoom=not args.no_zoom)
         ptz.connect()
         if args.list_profiles:
             print("\n".join(ptz.list_profiles()))

@@ -29,12 +29,16 @@ def inject_credentials(url: str, user: str, password: str) -> str:
 class OnvifPTZ:
     def __init__(self, host: str, port: int = 80, user: str = "", password: str = "",
                  profile: Optional[int] = None, invert_pan: bool = False,
-                 invert_tilt: bool = False, rate_hz: float = 10.0,
+                 invert_tilt: bool = False, rate_hz: float = 5.0,
+                 stale_s: float = 1.0, use_zoom: bool = True,
                  move_timeout: str = "PT2S", wsdl_dir: Optional[str] = None) -> None:
         self.host, self.port, self.user, self.password = host, port, user, password
         self.profile_idx = profile
         self.invert_pan, self.invert_tilt = invert_pan, invert_tilt
         self.rate_hz = rate_hz
+        self.stale_s = stale_s          # sem novo comando por esse tempo => para
+        self.use_zoom = use_zoom
+        self._target_t = time.monotonic()
         self.move_timeout = move_timeout
         self.wsdl_dir = wsdl_dir
         self.zoom_pos = 0.0
@@ -60,6 +64,10 @@ class OnvifPTZ:
         idx = self._pick_profile()
         self.token = self.profiles[idx].token
         self.profile_idx = idx
+        cfg = getattr(self.profiles[idx], "PTZConfiguration", None)
+        if cfg is not None and getattr(cfg, "DefaultContinuousZoomVelocitySpace", None) is None:
+            self.use_zoom = False       # lente fixa / sem zoom motorizado
+        log.info("Zoom ONVIF: %s", "sim" if self.use_zoom else "não (desligado)")
         log.info("Perfil ONVIF %d: %s", idx, self.describe_profile(idx))
         self._move_req = self.ptz.create_type("ContinuousMove")
         self._move_req.ProfileToken = self.token
@@ -98,7 +106,9 @@ class OnvifPTZ:
     def set_velocity(self, pan: float, tilt: float, zoom: float) -> None:
         pan = -pan if self.invert_pan else pan
         tilt = -tilt if self.invert_tilt else tilt
+        zoom = zoom if self.use_zoom else 0.0
         self._target = (max(-1, min(1, pan)), max(-1, min(1, tilt)), max(-1, min(1, zoom)))
+        self._target_t = time.monotonic()
 
     def stop(self) -> None:
         self._target = (0.0, 0.0, 0.0)
@@ -126,7 +136,10 @@ class OnvifPTZ:
 
     # ---------- internos ----------
     def _send_move(self, p: float, t: float, z: float) -> None:
-        self._move_req.Velocity = {"PanTilt": {"x": p, "y": t}, "Zoom": {"x": z}}
+        vel = {"PanTilt": {"x": p, "y": t}}
+        if self.use_zoom:
+            vel["Zoom"] = {"x": z}
+        self._move_req.Velocity = vel
         try:
             self._move_req.Timeout = self.move_timeout
         except Exception:
@@ -146,9 +159,11 @@ class OnvifPTZ:
         while not self._stop_evt.is_set():
             t0 = time.monotonic()
             tgt = self._target
+            if t0 - self._target_t > self.stale_s:      # watchdog: laço principal travou
+                tgt = (0.0, 0.0, 0.0)
             moving = any(abs(v) > 1e-3 for v in tgt)
             was_moving = any(abs(v) > 1e-3 for v in self._sent)
-            changed = max(abs(a - b) for a, b in zip(tgt, self._sent)) > 0.015
+            changed = max(abs(a - b) for a, b in zip(tgt, self._sent)) > 0.04
             try:
                 if not moving and was_moving:
                     self.ptz.Stop(self._stop_req)
