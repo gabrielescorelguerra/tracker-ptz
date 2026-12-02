@@ -99,13 +99,17 @@ def run(args) -> int:
     stop = {"v": False}
     signal.signal(signal.SIGINT, lambda *a: stop.update(v=True))
     signal.signal(signal.SIGTERM, lambda *a: stop.update(v=True))
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, lambda *a: stop.update(v=True))
+    import atexit
+    atexit.register(lambda: (ptz.stop(), getattr(ptz, "close", lambda: None)()))
 
     if args.gui:
         cv2.namedWindow("ptz-track")
         win = {"w": 1.0, "h": 1.0}
         cv2.setMouseCallback("ptz-track", lambda ev, x, y, f, u: ev == cv2.EVENT_LBUTTONDOWN and
                              selector.request_click(x / win["w"], y / win["h"]))
-    seq, last_t, fps = -1, time.monotonic(), 0.0
+    seq, last_t, fps, warned = -1, time.monotonic(), 0.0, 0.0
     try:
         while not stop["v"]:
             frame, seq = source.read(seq, timeout=1.0)
@@ -116,7 +120,7 @@ def run(args) -> int:
             now = time.monotonic()
             dt = now - last_t
             last_t = now
-            fps = 0.9 * fps + 0.1 / max(dt, 1e-3)
+            fps = 0.9 * fps + 0.1 / max(dt, 1e-3) if fps else 1.0 / max(dt, 1e-3)
 
             while hub.actions:
                 a = hub.actions.pop(0)
@@ -131,7 +135,12 @@ def run(args) -> int:
             target = selector.pick(dets)
             p = shared.snapshot()
             params = shared.p
-            cmd = ctrl.update(dt, target, params, getattr(ptz, "zoom_pos", 0.0))
+            # processamento lento => câmera mais lenta (evita oscilar/passar do ponto)
+            scale = min(1.0, max(0.3, fps / 10.0)) if fps > 0 else 1.0
+            if fps and fps < 6 and now - warned > 30:
+                warned = now
+                log.warning("Só %.1f fps: velocidade reduzida. Use --imgsz 480, substream ou --device cuda:0", fps)
+            cmd = ctrl.update(dt, target, params, getattr(ptz, "zoom_pos", 0.0), scale)
             if p["paused"]:
                 ptz.stop()
                 ctrl.reset()

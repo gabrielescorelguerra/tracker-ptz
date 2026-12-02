@@ -109,10 +109,10 @@ class PTZController:
         return v + _clamp(des - v, -lim, lim)
 
     def update(self, dt: float, det: Optional[Detection], p: Params,
-               zoom_pos: float = 0.0) -> Command:
+               zoom_pos: float = 0.0, speed_scale: float = 1.0) -> Command:
         dt = _clamp(dt, 1e-3, 0.5)
         s = _clamp(p.smoothness, 0.0, 1.0)
-        vmax = _lerp(0.12, 1.0, _clamp(p.speed, 0, 1)) / (1.0 + 2.0 * _clamp(zoom_pos, 0, 1))
+        vmax = _lerp(0.12, 1.0, _clamp(p.speed, 0, 1)) / (1.0 + 2.0 * _clamp(zoom_pos, 0, 1)) * _clamp(speed_scale, 0.2, 1.0)
         zmax = _lerp(0.04, 0.5, _clamp(p.zoom_speed, 0, 1))
         amax = _lerp(8.0, 0.5, s)
         des_pan = des_tilt = des_zoom = 0.0

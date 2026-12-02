@@ -42,6 +42,9 @@ class OnvifPTZ:
         self.move_timeout = move_timeout
         self.wsdl_dir = wsdl_dir
         self.zoom_pos = 0.0
+        self.pos = None                 # (pan, tilt) atuais, se a câmera informar
+        self.limits = None              # (xmin, xmax, ymin, ymax) do perfil, se houver
+        self.timeout_ok = True
         self._target = (0.0, 0.0, 0.0)
         self._sent = (0.0, 0.0, 0.0)
         self._sent_t = 0.0
@@ -55,7 +58,11 @@ class OnvifPTZ:
     def connect(self) -> None:
         from onvif import ONVIFCamera  # import tardio: só precisa quando há câmera
         kw = {"wsdl_dir": self.wsdl_dir} if self.wsdl_dir else {}
-        self.cam = ONVIFCamera(self.host, self.port, self.user, self.password, **kw)
+        try:   # adjust_time compensa relógio da câmera diferente do PC
+            self.cam = ONVIFCamera(self.host, self.port, self.user, self.password,
+                                   adjust_time=True, **kw)
+        except TypeError:
+            self.cam = ONVIFCamera(self.host, self.port, self.user, self.password, **kw)
         self.media = self.cam.create_media_service()
         self.ptz = self.cam.create_ptz_service()
         self.profiles = list(self.media.GetProfiles())
@@ -67,6 +74,8 @@ class OnvifPTZ:
         cfg = getattr(self.profiles[idx], "PTZConfiguration", None)
         if cfg is not None and getattr(cfg, "DefaultContinuousZoomVelocitySpace", None) is None:
             self.use_zoom = False       # lente fixa / sem zoom motorizado
+        self.limits = self._read_limits(cfg)
+        log.info("Limites pan/tilt: %s", self.limits or "não informados (firmware decide)")
         log.info("Zoom ONVIF: %s", "sim" if self.use_zoom else "não (desligado)")
         log.info("Perfil ONVIF %d: %s", idx, self.describe_profile(idx))
         self._move_req = self.ptz.create_type("ContinuousMove")
@@ -75,6 +84,27 @@ class OnvifPTZ:
         self._stop_req.ProfileToken = self.token
         self._stop_req.PanTilt = True
         self._stop_req.Zoom = True
+
+    @staticmethod
+    def _read_limits(cfg):
+        try:
+            r = cfg.PanTiltLimits.Range
+            return (float(r.XRange.Min), float(r.XRange.Max), float(r.YRange.Min), float(r.YRange.Max))
+        except Exception:
+            return None
+
+    def _clip_to_limits(self, p: float, t: float):
+        """Não empurra contra o batente: zera o eixo que já está no limite."""
+        if self.limits is None or self.pos is None:
+            return p, t
+        x, y = self.pos
+        x0, x1, y0, y1 = self.limits
+        mx, my = 0.03 * (x1 - x0), 0.03 * (y1 - y0)
+        if (p > 0 and x >= x1 - mx) or (p < 0 and x <= x0 + mx):
+            p = 0.0
+        if (t > 0 and y >= y1 - my) or (t < 0 and y <= y0 + my):
+            t = 0.0
+        return p, t
 
     def _pick_profile(self) -> int:
         if self.profile_idx is not None:
@@ -140,16 +170,29 @@ class OnvifPTZ:
         if self.use_zoom:
             vel["Zoom"] = {"x": z}
         self._move_req.Velocity = vel
+        self._move_req.Timeout = self.move_timeout if self.timeout_ok else None
         try:
-            self._move_req.Timeout = self.move_timeout
+            self.ptz.ContinuousMove(self._move_req)
         except Exception:
+            if not self.timeout_ok:
+                raise
+            log.warning("Câmera rejeitou Timeout; seguindo sem ele (só o watchdog local protege)")
+            self.timeout_ok = False
             self._move_req.Timeout = None
-        self.ptz.ContinuousMove(self._move_req)
+            self.ptz.ContinuousMove(self._move_req)
 
     def _poll_zoom(self) -> None:
         try:
             st = self.ptz.GetStatus({"ProfileToken": self.token})
-            self.zoom_pos = float(st.Position.Zoom.x)
+            pos = st.Position
+            try:
+                self.zoom_pos = float(pos.Zoom.x)
+            except Exception:
+                pass
+            try:
+                self.pos = (float(pos.PanTilt.x), float(pos.PanTilt.y))
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -163,6 +206,9 @@ class OnvifPTZ:
                 tgt = (0.0, 0.0, 0.0)
             moving = any(abs(v) > 1e-3 for v in tgt)
             was_moving = any(abs(v) > 1e-3 for v in self._sent)
+            if moving:
+                tgt = (*self._clip_to_limits(tgt[0], tgt[1]), tgt[2])
+                moving = any(abs(v) > 1e-3 for v in tgt)
             changed = max(abs(a - b) for a, b in zip(tgt, self._sent)) > 0.04
             try:
                 if not moving and was_moving:
@@ -171,7 +217,7 @@ class OnvifPTZ:
                 elif moving and (changed or t0 - self._sent_t > 0.8):
                     self._send_move(*tgt)
                     self._sent, self._sent_t = tgt, t0
-                if t0 - last_status > 1.5:
+                if t0 - last_status > (0.5 if moving else 1.5):
                     self._poll_zoom()
                     last_status = t0
             except Exception as e:
