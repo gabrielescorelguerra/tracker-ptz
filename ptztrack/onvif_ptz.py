@@ -1,0 +1,166 @@
+"""Controle PTZ via ONVIF (onvif-zeep) com envio assíncrono.
+
+As chamadas SOAP levam dezenas de ms; rodam numa thread própria e o loop de visão
+só atualiza a "velocidade desejada". Cada ContinuousMove leva Timeout curto: se o
+programa travar, a câmera para sozinha.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Optional
+from urllib.parse import quote, urlparse, urlunparse
+
+log = logging.getLogger("ptz.onvif")
+
+
+def inject_credentials(url: str, user: str, password: str) -> str:
+    u = urlparse(url)
+    if u.username or not user:
+        return url
+    host = u.hostname or ""
+    if u.port:
+        host += f":{u.port}"
+    netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{host}"
+    return urlunparse(u._replace(netloc=netloc))
+
+
+class OnvifPTZ:
+    def __init__(self, host: str, port: int = 80, user: str = "", password: str = "",
+                 profile: Optional[int] = None, invert_pan: bool = False,
+                 invert_tilt: bool = False, rate_hz: float = 10.0,
+                 move_timeout: str = "PT2S", wsdl_dir: Optional[str] = None) -> None:
+        self.host, self.port, self.user, self.password = host, port, user, password
+        self.profile_idx = profile
+        self.invert_pan, self.invert_tilt = invert_pan, invert_tilt
+        self.rate_hz = rate_hz
+        self.move_timeout = move_timeout
+        self.wsdl_dir = wsdl_dir
+        self.zoom_pos = 0.0
+        self._target = (0.0, 0.0, 0.0)
+        self._sent = (0.0, 0.0, 0.0)
+        self._sent_t = 0.0
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.cam = self.media = self.ptz = None
+        self.profiles = []
+        self.token = None
+
+    # ---------- conexão ----------
+    def connect(self) -> None:
+        from onvif import ONVIFCamera  # import tardio: só precisa quando há câmera
+        kw = {"wsdl_dir": self.wsdl_dir} if self.wsdl_dir else {}
+        self.cam = ONVIFCamera(self.host, self.port, self.user, self.password, **kw)
+        self.media = self.cam.create_media_service()
+        self.ptz = self.cam.create_ptz_service()
+        self.profiles = list(self.media.GetProfiles())
+        if not self.profiles:
+            raise RuntimeError("Câmera não retornou perfis ONVIF")
+        idx = self._pick_profile()
+        self.token = self.profiles[idx].token
+        self.profile_idx = idx
+        log.info("Perfil ONVIF %d: %s", idx, self.describe_profile(idx))
+        self._move_req = self.ptz.create_type("ContinuousMove")
+        self._move_req.ProfileToken = self.token
+        self._stop_req = self.ptz.create_type("Stop")
+        self._stop_req.ProfileToken = self.token
+        self._stop_req.PanTilt = True
+        self._stop_req.Zoom = True
+
+    def _pick_profile(self) -> int:
+        if self.profile_idx is not None:
+            return self.profile_idx
+        # padrão: primeiro perfil que tenha PTZ configurado
+        for i, p in enumerate(self.profiles):
+            if getattr(p, "PTZConfiguration", None) is not None:
+                return i
+        return 0
+
+    def describe_profile(self, i: int) -> str:
+        p = self.profiles[i]
+        v = getattr(p, "VideoEncoderConfiguration", None)
+        if v is None:
+            return f"{p.Name}"
+        res = getattr(v, "Resolution", None)
+        wh = f"{res.Width}x{res.Height}" if res is not None else "?"
+        return f"{p.Name} [{v.Encoding} {wh}]"
+
+    def list_profiles(self) -> list[str]:
+        return [f"{i}: {self.describe_profile(i)}" for i in range(len(self.profiles))]
+
+    def stream_uri(self) -> str:
+        setup = {"Stream": "RTP-Unicast", "Transport": {"Protocol": "RTSP"}}
+        uri = self.media.GetStreamUri({"StreamSetup": setup, "ProfileToken": self.token}).Uri
+        return inject_credentials(uri, self.user, self.password)
+
+    # ---------- comandos ----------
+    def set_velocity(self, pan: float, tilt: float, zoom: float) -> None:
+        pan = -pan if self.invert_pan else pan
+        tilt = -tilt if self.invert_tilt else tilt
+        self._target = (max(-1, min(1, pan)), max(-1, min(1, tilt)), max(-1, min(1, zoom)))
+
+    def stop(self) -> None:
+        self._target = (0.0, 0.0, 0.0)
+
+    def home(self) -> None:
+        self.stop()
+        try:
+            self.ptz.GotoHomePosition({"ProfileToken": self.token})
+        except Exception as e:  # nem toda câmera tem home
+            log.warning("GotoHomePosition falhou: %s", e)
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="onvif-ptz")
+        self._thread.start()
+
+    def close(self) -> None:
+        self._target = (0.0, 0.0, 0.0)
+        self._stop_evt.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        try:
+            self.ptz.Stop(self._stop_req)
+        except Exception:
+            pass
+
+    # ---------- internos ----------
+    def _send_move(self, p: float, t: float, z: float) -> None:
+        self._move_req.Velocity = {"PanTilt": {"x": p, "y": t}, "Zoom": {"x": z}}
+        try:
+            self._move_req.Timeout = self.move_timeout
+        except Exception:
+            self._move_req.Timeout = None
+        self.ptz.ContinuousMove(self._move_req)
+
+    def _poll_zoom(self) -> None:
+        try:
+            st = self.ptz.GetStatus({"ProfileToken": self.token})
+            self.zoom_pos = float(st.Position.Zoom.x)
+        except Exception:
+            pass
+
+    def _worker(self) -> None:
+        period = 1.0 / self.rate_hz
+        last_status = 0.0
+        while not self._stop_evt.is_set():
+            t0 = time.monotonic()
+            tgt = self._target
+            moving = any(abs(v) > 1e-3 for v in tgt)
+            was_moving = any(abs(v) > 1e-3 for v in self._sent)
+            changed = max(abs(a - b) for a, b in zip(tgt, self._sent)) > 0.015
+            try:
+                if not moving and was_moving:
+                    self.ptz.Stop(self._stop_req)
+                    self._sent = (0.0, 0.0, 0.0)
+                elif moving and (changed or t0 - self._sent_t > 0.8):
+                    self._send_move(*tgt)
+                    self._sent, self._sent_t = tgt, t0
+                if t0 - last_status > 1.5:
+                    self._poll_zoom()
+                    last_status = t0
+            except Exception as e:
+                log.warning("Erro ONVIF: %s", e)
+                time.sleep(0.5)
+            dt = time.monotonic() - t0
+            time.sleep(max(0.0, period - dt))

@@ -1,0 +1,4 @@
+numpy
+opencv-python        # inclui FFmpeg com decodificador H.265/HEVC
+onvif-zeep
+ultralytics          # YOLO + ByteTrack (opcional: sem ele cai no HOG)
