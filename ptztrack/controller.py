@@ -154,9 +154,16 @@ class PTZController:
             self.noise_y = self.noise_y * decay + self.rng.gauss(0, sig) * math.sqrt(1 - decay ** 2)
 
             lead = p.lead_s * (1 - 0.5 * s)
-            aim_y = self.fcy - 0.25 * self.fh       # mira no peito/cabeça
+            # Quanto mais perto (pessoa maior no quadro), mais a mira sobe do peito
+            # para a cabeça. Referência = TOPO da caixa, que continua confiável mesmo
+            # quando o corpo é cortado embaixo pelo zoom.
+            w = _clamp((self.fh - 0.30) / 0.50, 0.0, 1.0) * _clamp(p.head_focus, 0, 1)
+            w = w * w * (3 - 2 * w)                  # transição suave
+            top = self.fcy - self.fh / 2
+            aim_y = top + _lerp(0.25, 0.08, w) * self.fh
+            frame_y = _lerp(p.frame_y, p.head_y, w)
             err_x = (self.fcx + lead * self.vx) - p.frame_x + self.noise_x
-            err_y = (aim_y + lead * self.vy) - p.frame_y + self.noise_y
+            err_y = (aim_y + lead * self.vy) - frame_y + self.noise_y
 
             reaction = p.reaction_ms / 1000.0 * (1 + (self.react_jitter - 1) * hz)
             ex = self.gx.update(err_x, p.deadzone, reaction, dt)

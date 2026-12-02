@@ -109,6 +109,7 @@ def run(args) -> int:
         win = {"w": 1.0, "h": 1.0}
         cv2.setMouseCallback("ptz-track", lambda ev, x, y, f, u: ev == cv2.EVENT_LBUTTONDOWN and
                              selector.request_click(x / win["w"], y / win["h"]))
+    health_t = 0.0
     seq, last_t, fps, warned = -1, time.monotonic(), 0.0, 0.0
     try:
         while not stop["v"]:
@@ -150,6 +151,14 @@ def run(args) -> int:
             vis = _overlay(frame, dets, target, cmd, params, fps, p["paused"])
             hub.status.update(state="paused" if p["paused"] else cmd.state, fps=fps,
                               zoom=getattr(ptz, "zoom_pos", 0.0), pan=cmd.pan, tilt=cmd.tilt)
+            if hasattr(ptz, "stats"):
+                st = ptz.stats()
+                hub.status["health"] = st
+                if now - health_t > 30:
+                    health_t = now
+                    if st["cmd"] > 240 or st["rev"] > 20 or st["err"] > 5 or st["lim"] > 10:
+                        log.warning("Câmera sendo exigida demais (60s): %s — aumente --smoothness, "
+                                    "reduza --speed", st)
             ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
                 hub.publish(jpg.tobytes())

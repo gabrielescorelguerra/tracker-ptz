@@ -102,3 +102,28 @@ def test_smoothness_reduces_jerk():
     _, _, _, j_low = run_sim(Params(smoothness=0.05))
     _, _, _, j_high = run_sim(Params(smoothness=0.9))
     assert statistics.mean(j_high) < statistics.mean(j_low)
+
+
+def test_head_focus_when_close():
+    # pessoa grande (zoom alto): cabeça (topo da caixa) deve ir para head_y
+    def settle(h, hf):
+        p = Params(humanize=0, reaction_ms=0, smoothness=0, head_focus=hf, head_y=0.30,
+                   frame_y=0.40, zoom_enabled=False, deadzone=0.0)
+        c = PTZController(seed=1)
+        for _ in range(5):
+            cmd = c.update(0.05, det(0.5, 0.3 + h / 2 - 0.0, h), p)
+        return cmd.err_y
+    # mesma caixa: com foco na cabeça o erro vertical muda de forma coerente com o topo
+    top_y = 0.3
+    e_head = settle(0.9, 1.0)       # mira = topo + 0.08*0.9 = 0.372 ; alvo 0.30
+    e_chest = settle(0.9, 0.0)      # mira = topo + 0.25*0.9 = 0.525 ; alvo 0.40
+    assert abs(e_head - (top_y + 0.08 * 0.9 - 0.30)) < 1e-6
+    assert abs(e_chest - (top_y + 0.25 * 0.9 - 0.40)) < 1e-6
+
+
+def test_no_head_switch_when_far():
+    p = Params(humanize=0, reaction_ms=0, smoothness=0, head_focus=1.0, zoom_enabled=False)
+    c = PTZController(seed=1)
+    for _ in range(5):
+        cmd = c.update(0.05, det(0.5, 0.5, 0.2), p)
+    assert abs(cmd.err_y - ((0.5 - 0.1 + 0.25 * 0.2) - p.frame_y)) < 1e-6

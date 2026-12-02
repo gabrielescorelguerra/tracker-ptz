@@ -49,7 +49,7 @@ async function init(){
 }
 $('v').onclick=e=>{const r=e.target.getBoundingClientRect();post('/api/select',{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height})};
 setInterval(async()=>{try{const s=await j('/api/status');$('st').textContent=
- `${s.state} · ${s.fps.toFixed(0)} fps · zoom ${s.zoom.toFixed(2)} · pan ${s.pan.toFixed(2)} tilt ${s.tilt.toFixed(2)}`;
+ `${s.state} · ${s.fps.toFixed(0)} fps · zoom ${s.zoom.toFixed(2)} · ${s.health?`cmds/min ${s.health.cmd} · inversões ${s.health.rev} · erros ${s.health.err} · limite ${s.health.lim} · `:''} pan ${s.pan.toFixed(2)} tilt ${s.tilt.toFixed(2)}`;
  $('pb').textContent=s.paused?'Retomar':'Pausar'}catch(e){}},500);
 init();
 </script>"""

@@ -7,6 +7,7 @@ programa travar, a câmera para sozinha.
 from __future__ import annotations
 
 import logging
+from collections import deque
 import threading
 import time
 from typing import Optional
@@ -45,6 +46,8 @@ class OnvifPTZ:
         self.pos = None                 # (pan, tilt) atuais, se a câmera informar
         self.limits = None              # (xmin, xmax, ymin, ymax) do perfil, se houver
         self.timeout_ok = True
+        self._ev = {"cmd": deque(), "rev": deque(), "err": deque(), "lim": deque()}
+        self._last_dir = (0, 0)
         self._target = (0.0, 0.0, 0.0)
         self._sent = (0.0, 0.0, 0.0)
         self._sent_t = 0.0
@@ -162,6 +165,19 @@ class OnvifPTZ:
         except Exception as e:  # nem toda câmera tem home
             log.warning("GotoHomePosition falhou: %s", e)
 
+    def _note(self, kind: str) -> None:
+        self._ev[kind].append(time.monotonic())
+
+    def stats(self) -> dict:
+        """Eventos dos últimos 60 s: comandos/min, inversões de sentido, erros, bloqueios de limite."""
+        now = time.monotonic()
+        out = {}
+        for k, q in self._ev.items():
+            while q and now - q[0] > 60:
+                q.popleft()
+            out[k] = len(q)
+        return out
+
     def start(self) -> None:
         self._thread = threading.Thread(target=self._worker, daemon=True, name="onvif-ptz")
         self._thread.start()
@@ -219,7 +235,10 @@ class OnvifPTZ:
             moving = any(abs(v) > 1e-3 for v in tgt)
             was_moving = any(abs(v) > 1e-3 for v in self._sent)
             if moving:
-                tgt = (*self._clip_to_limits(tgt[0], tgt[1]), tgt[2])
+                clipped = self._clip_to_limits(tgt[0], tgt[1])
+                if clipped != tgt[:2]:
+                    self._note("lim")
+                tgt = (*clipped, tgt[2])
                 moving = any(abs(v) > 1e-3 for v in tgt)
             changed = max(abs(a - b) for a, b in zip(tgt, self._sent)) > 0.04
             try:
@@ -228,11 +247,17 @@ class OnvifPTZ:
                     self._sent = (0.0, 0.0, 0.0)
                 elif moving and (changed or t0 - self._sent_t > 0.8):
                     self._send_move(*tgt)
+                    self._note("cmd")
+                    d = tuple((v > 0.05) - (v < -0.05) for v in tgt[:2])
+                    if any(a and b and a != b for a, b in zip(d, self._last_dir)):
+                        self._note("rev")       # inverteu o sentido sem passar por parada
+                    self._last_dir = d
                     self._sent, self._sent_t = tgt, t0
                 if t0 - last_status > (0.5 if moving else 1.5):
                     self._poll_zoom()
                     last_status = t0
             except Exception as e:
+                self._note("err")
                 log.warning("Erro ONVIF: %s", e)
                 time.sleep(0.5)
             dt = time.monotonic() - t0
