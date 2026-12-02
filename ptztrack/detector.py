@@ -97,7 +97,10 @@ class TargetSelector:
             if chosen is None:
                 # continuidade espacial (HOG, ou ByteTrack trocou de ID)
                 near = min(dets, key=lambda d: abs(d.cx - self.last.cx) + abs(d.cy - self.last.cy))
-                if abs(near.cx - self.last.cx) + abs(near.cy - self.last.cy) < 0.3:
+                # quanto mais tempo sumido (câmera seguiu a trajetória prevista),
+                # mais longe do último ponto ele pode reaparecer
+                radius = 0.3 + 0.6 * min(1.0, (now - self.last_seen) / 1.0)
+                if abs(near.cx - self.last.cx) + abs(near.cy - self.last.cy) < radius:
                     chosen = near
         if chosen is not None:
             self._lock(chosen, now)

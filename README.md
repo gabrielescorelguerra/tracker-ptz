@@ -27,6 +27,23 @@ python -m ptztrack --host 192.168.1.64 --password SENHA --profile 1 --device cud
 - Streams pesados (4K/5MP): `--backend ffmpeg --hwaccel auto` (precisa do `ffmpeg` instalado; `cuda`, `vaapi`, `qsv`, `videotoolbox`...).
 - Se a URL ONVIF não servir: `--rtsp rtsp://user:senha@ip:554/...`.
 
+### Presets (botões na UI ou `--preset nome`)
+| Preset | Comportamento |
+|---|---|
+| `cinema` | lento, macio, sem pressa — bom pra transmissão |
+| `humano` | reação variável, micro-correções e ritmo de mão irregular (gera mais comandos) |
+| `palestra` | quase parado; só mexe quando a pessoa realmente anda |
+| `esporte` | reage rápido e prevê a trajetória com força |
+| `preciso` | sem humanização, centraliza o mais exato possível |
+
+Mexer em qualquer slider depois do preset vira "Personalizado".
+
+### Saúde da PTZ
+A UI mostra uma tabela (últimos 60 s) com verde/amarelo/vermelho e o que fazer:
+comandos ONVIF/min, inversões de sentido, % do tempo em movimento, batidas no fim do curso,
+erros ONVIF, fps de processamento e % do tempo com alvo. Os limites são heurísticos
+(`ptztrack/health.py`) — ajuste se conhecer sua câmera.
+
 ### Parâmetros (sliders na UI, ou flags `--smoothness 0.8` etc.)
 | Parâmetro | Efeito |
 |---|---|
@@ -34,8 +51,12 @@ python -m ptztrack --host 192.168.1.64 --password SENHA --profile 1 --device cud
 | `smoothness` | 0 direto/nervoso … 1 cinematográfico (filtro + limite de aceleração) |
 | `speed` / `zoom_speed` | velocidade máxima do pan/tilt e do zoom |
 | `deadzone` | quanto a pessoa pode se mexer sem a câmera reagir |
-| `reaction_ms`, `humanize` | atraso de reação e leve imperfeição humana |
+| `reaction_ms` | atraso médio de reação |
+| `humanize` | varia o atraso a cada movimento (às vezes rápido, às vezes "distraído") e a demora pra perceber que a pessoa parou |
+| `tremor` | micro-correções ocasionais e ritmo de mão irregular (aumenta comandos/min) |
 | `lead_s` | antecipa pra onde a pessoa está indo |
+| `predict_s` | se a pessoa sai do quadro correndo, continua na trajetória prevista por até X s |
+| `head_focus`, `head_y` | ao aproximar, mira na cabeça em vez do peito |
 | `frame_x`, `frame_y` | onde enquadrar a pessoa |
 
 Se pan/tilt andarem ao contrário: `--invert-pan` / `--invert-tilt`.

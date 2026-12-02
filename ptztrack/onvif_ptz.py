@@ -27,32 +27,154 @@ def inject_credentials(url: str, user: str, password: str) -> str:
     return urlunparse(u._replace(netloc=netloc))
 
 
-class OnvifPTZ:
-    def __init__(self, host: str, port: int = 80, user: str = "", password: str = "",
-                 profile: Optional[int] = None, invert_pan: bool = False,
-                 invert_tilt: bool = False, rate_hz: float = 5.0,
-                 stale_s: float = 1.0, use_zoom: bool = True,
-                 move_timeout: str = "PT2S", wsdl_dir: Optional[str] = None) -> None:
-        self.host, self.port, self.user, self.password = host, port, user, password
-        self.profile_idx = profile
+class PTZBase:
+    """Envio de velocidades com limite de taxa, watchdog, limites de curso e métricas.
+
+    Subclasses implementam _do_move, _do_stop e _do_status.
+    """
+
+    def __init__(self, invert_pan: bool = False, invert_tilt: bool = False,
+                 rate_hz: float = 5.0, stale_s: float = 1.0, use_zoom: bool = True) -> None:
         self.invert_pan, self.invert_tilt = invert_pan, invert_tilt
         self.rate_hz = rate_hz
         self.stale_s = stale_s          # sem novo comando por esse tempo => para
         self.use_zoom = use_zoom
-        self._target_t = time.monotonic()
-        self.move_timeout = move_timeout
-        self.wsdl_dir = wsdl_dir
         self.zoom_pos = 0.0
         self.pos = None                 # (pan, tilt) atuais, se a câmera informar
-        self.limits = None              # (xmin, xmax, ymin, ymax) do perfil, se houver
-        self.timeout_ok = True
+        self.limits = None              # (xmin, xmax, ymin, ymax), se houver
         self._ev = {"cmd": deque(), "rev": deque(), "err": deque(), "lim": deque()}
+        self._duty: deque = deque()     # (t, movendo?) a cada ciclo do worker
         self._last_dir = (0, 0)
         self._target = (0.0, 0.0, 0.0)
+        self._target_t = time.monotonic()
         self._sent = (0.0, 0.0, 0.0)
         self._sent_t = 0.0
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    # ---- para subclasses ----
+    def _do_move(self, p: float, t: float, z: float) -> None:
+        raise NotImplementedError
+
+    def _do_stop(self) -> None:
+        raise NotImplementedError
+
+    def _do_status(self) -> None:
+        pass
+
+    # ---- API ----
+    def set_velocity(self, pan: float, tilt: float, zoom: float) -> None:
+        pan = -pan if self.invert_pan else pan
+        tilt = -tilt if self.invert_tilt else tilt
+        zoom = zoom if self.use_zoom else 0.0
+        self._target = (max(-1, min(1, pan)), max(-1, min(1, tilt)), max(-1, min(1, zoom)))
+        self._target_t = time.monotonic()
+
+    def stop(self) -> None:
+        self._target = (0.0, 0.0, 0.0)
+        self._target_t = time.monotonic()
+
+    def home(self) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="ptz")
+        self._thread.start()
+
+    def close(self) -> None:
+        self._target = (0.0, 0.0, 0.0)
+        self._stop_evt.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        try:
+            self._do_stop()
+        except Exception:
+            pass
+
+    def stats(self) -> dict:
+        """Últimos 60 s: comandos, inversões, erros, batidas no limite (contagens) e duty (%)."""
+        now = time.monotonic()
+        out = {}
+        for k, q in self._ev.items():
+            while q and now - q[0] > 60:
+                q.popleft()
+            out[k] = len(q)
+        while self._duty and now - self._duty[0][0] > 60:
+            self._duty.popleft()
+        out["duty"] = round(100 * sum(m for _, m in self._duty) / len(self._duty)) if self._duty else 0
+        return out
+
+    # ---- internos ----
+    def _note(self, kind: str) -> None:
+        self._ev[kind].append(time.monotonic())
+
+    def _clip_to_limits(self, p: float, t: float):
+        """Não empurra contra o batente: zera o eixo que já está no limite."""
+        if self.limits is None or self.pos is None:
+            return p, t
+        x, y = self.pos
+        x0, x1, y0, y1 = self.limits
+        mx, my = 0.03 * (x1 - x0), 0.03 * (y1 - y0)
+        if (p > 0 and x >= x1 - mx) or (p < 0 and x <= x0 + mx):
+            p = 0.0
+        if (t > 0 and y >= y1 - my) or (t < 0 and y <= y0 + my):
+            t = 0.0
+        return p, t
+
+    def _worker(self) -> None:
+        period = 1.0 / self.rate_hz
+        last_status = 0.0
+        while not self._stop_evt.is_set():
+            t0 = time.monotonic()
+            tgt = self._target
+            if t0 - self._target_t > self.stale_s:      # watchdog: laço principal travou
+                tgt = (0.0, 0.0, 0.0)
+            moving = any(abs(v) > 1e-3 for v in tgt)
+            was_moving = any(abs(v) > 1e-3 for v in self._sent)
+            if moving:
+                clipped = self._clip_to_limits(tgt[0], tgt[1])
+                if clipped != tgt[:2]:
+                    self._note("lim")
+                tgt = (*clipped, tgt[2])
+                moving = any(abs(v) > 1e-3 for v in tgt)
+            changed = max(abs(a - b) for a, b in zip(tgt, self._sent)) > 0.04
+            try:
+                if not moving and was_moving:
+                    self._do_stop()
+                    self._sent = (0.0, 0.0, 0.0)
+                    self._last_dir = (0, 0)
+                elif moving and (changed or t0 - self._sent_t > 0.8):
+                    self._do_move(*tgt)
+                    self._note("cmd")
+                    d = tuple((v > 0.05) - (v < -0.05) for v in tgt[:2])
+                    if any(a and b and a != b for a, b in zip(d, self._last_dir)):
+                        self._note("rev")       # inverteu o sentido sem passar por parada
+                    self._last_dir = d
+                    self._sent, self._sent_t = tgt, t0
+                if t0 - last_status > (0.5 if moving else 1.5):
+                    self._do_status()
+                    last_status = t0
+            except Exception as e:
+                self._note("err")
+                log.warning("Erro PTZ: %s", e)
+                time.sleep(0.5)
+            self._duty.append((t0, any(abs(v) > 1e-3 for v in self._sent)))
+            dt = time.monotonic() - t0
+            time.sleep(max(0.0, period - dt))
+
+
+class OnvifPTZ(PTZBase):
+    def __init__(self, host: str, port: int = 2000, user: str = "", password: str = "",
+                 profile: Optional[int] = None, invert_pan: bool = False,
+                 invert_tilt: bool = False, rate_hz: float = 5.0,
+                 stale_s: float = 1.0, use_zoom: bool = True,
+                 move_timeout: str = "PT2S", wsdl_dir: Optional[str] = None) -> None:
+        super().__init__(invert_pan, invert_tilt, rate_hz, stale_s, use_zoom)
+        self.host, self.port, self.user, self.password = host, port, user, password
+        self.profile_idx = profile
+        self.move_timeout = move_timeout
+        self.wsdl_dir = wsdl_dir
+        self.timeout_ok = True
         self.cam = self.media = self.ptz = None
         self.profiles = []
         self.token = None
@@ -108,19 +230,6 @@ class OnvifPTZ:
         except Exception:
             return None
 
-    def _clip_to_limits(self, p: float, t: float):
-        """Não empurra contra o batente: zera o eixo que já está no limite."""
-        if self.limits is None or self.pos is None:
-            return p, t
-        x, y = self.pos
-        x0, x1, y0, y1 = self.limits
-        mx, my = 0.03 * (x1 - x0), 0.03 * (y1 - y0)
-        if (p > 0 and x >= x1 - mx) or (p < 0 and x <= x0 + mx):
-            p = 0.0
-        if (t > 0 and y >= y1 - my) or (t < 0 and y <= y0 + my):
-            t = 0.0
-        return p, t
-
     def _pick_profile(self) -> int:
         if self.profile_idx is not None:
             return self.profile_idx
@@ -148,16 +257,6 @@ class OnvifPTZ:
         return inject_credentials(uri, self.user, self.password)
 
     # ---------- comandos ----------
-    def set_velocity(self, pan: float, tilt: float, zoom: float) -> None:
-        pan = -pan if self.invert_pan else pan
-        tilt = -tilt if self.invert_tilt else tilt
-        zoom = zoom if self.use_zoom else 0.0
-        self._target = (max(-1, min(1, pan)), max(-1, min(1, tilt)), max(-1, min(1, zoom)))
-        self._target_t = time.monotonic()
-
-    def stop(self) -> None:
-        self._target = (0.0, 0.0, 0.0)
-
     def home(self) -> None:
         self.stop()
         try:
@@ -165,35 +264,8 @@ class OnvifPTZ:
         except Exception as e:  # nem toda câmera tem home
             log.warning("GotoHomePosition falhou: %s", e)
 
-    def _note(self, kind: str) -> None:
-        self._ev[kind].append(time.monotonic())
-
-    def stats(self) -> dict:
-        """Eventos dos últimos 60 s: comandos/min, inversões de sentido, erros, bloqueios de limite."""
-        now = time.monotonic()
-        out = {}
-        for k, q in self._ev.items():
-            while q and now - q[0] > 60:
-                q.popleft()
-            out[k] = len(q)
-        return out
-
-    def start(self) -> None:
-        self._thread = threading.Thread(target=self._worker, daemon=True, name="onvif-ptz")
-        self._thread.start()
-
-    def close(self) -> None:
-        self._target = (0.0, 0.0, 0.0)
-        self._stop_evt.set()
-        if self._thread:
-            self._thread.join(timeout=2)
-        try:
-            self.ptz.Stop(self._stop_req)
-        except Exception:
-            pass
-
     # ---------- internos ----------
-    def _send_move(self, p: float, t: float, z: float) -> None:
+    def _do_move(self, p: float, t: float, z: float) -> None:
         vel = {"PanTilt": {"x": p, "y": t}}
         if self.use_zoom:
             vel["Zoom"] = {"x": z}
@@ -209,7 +281,10 @@ class OnvifPTZ:
             self._move_req.Timeout = None
             self.ptz.ContinuousMove(self._move_req)
 
-    def _poll_zoom(self) -> None:
+    def _do_stop(self) -> None:
+        self.ptz.Stop(self._stop_req)
+
+    def _do_status(self) -> None:
         try:
             st = self.ptz.GetStatus({"ProfileToken": self.token})
             pos = st.Position
@@ -223,42 +298,3 @@ class OnvifPTZ:
                 pass
         except Exception:
             pass
-
-    def _worker(self) -> None:
-        period = 1.0 / self.rate_hz
-        last_status = 0.0
-        while not self._stop_evt.is_set():
-            t0 = time.monotonic()
-            tgt = self._target
-            if t0 - self._target_t > self.stale_s:      # watchdog: laço principal travou
-                tgt = (0.0, 0.0, 0.0)
-            moving = any(abs(v) > 1e-3 for v in tgt)
-            was_moving = any(abs(v) > 1e-3 for v in self._sent)
-            if moving:
-                clipped = self._clip_to_limits(tgt[0], tgt[1])
-                if clipped != tgt[:2]:
-                    self._note("lim")
-                tgt = (*clipped, tgt[2])
-                moving = any(abs(v) > 1e-3 for v in tgt)
-            changed = max(abs(a - b) for a, b in zip(tgt, self._sent)) > 0.04
-            try:
-                if not moving and was_moving:
-                    self.ptz.Stop(self._stop_req)
-                    self._sent = (0.0, 0.0, 0.0)
-                elif moving and (changed or t0 - self._sent_t > 0.8):
-                    self._send_move(*tgt)
-                    self._note("cmd")
-                    d = tuple((v > 0.05) - (v < -0.05) for v in tgt[:2])
-                    if any(a and b and a != b for a, b in zip(d, self._last_dir)):
-                        self._note("rev")       # inverteu o sentido sem passar por parada
-                    self._last_dir = d
-                    self._sent, self._sent_t = tgt, t0
-                if t0 - last_status > (0.5 if moving else 1.5):
-                    self._poll_zoom()
-                    last_status = t0
-            except Exception as e:
-                self._note("err")
-                log.warning("Erro ONVIF: %s", e)
-                time.sleep(0.5)
-            dt = time.monotonic() - t0
-            time.sleep(max(0.0, period - dt))

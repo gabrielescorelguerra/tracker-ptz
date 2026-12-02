@@ -13,16 +13,18 @@ from typing import Optional
 import numpy as np
 
 from .controller import Detection
+from .onvif_ptz import PTZBase
 
 
 class SimWorld:
     def __init__(self, seed: int = 0, aspect: float = 16 / 9, fov0: float = 60.0,
                  pan_rate: float = 45.0, tilt_rate: float = 30.0, zoom_rate: float = 0.5,
-                 latency: float = 0.15) -> None:
+                 latency: float = 0.15, walk_speed: float = 1.3) -> None:
         self.rng = random.Random(seed)
         self.aspect, self.fov0 = aspect, fov0
         self.pan_rate, self.tilt_rate, self.zoom_rate = pan_rate, tilt_rate, zoom_rate
         self.latency = latency
+        self.walk_speed = walk_speed
         self.pan = self.tilt = 0.0
         self.zoom = 0.0                 # 0..1
         self.t = 0.0
@@ -57,7 +59,7 @@ class SimWorld:
         if self._pause > 0:
             self._pause -= dt
         else:
-            speed = math.degrees(1.3 / self.dist)           # ~1.3 m/s
+            speed = math.degrees(self.walk_speed / self.dist)
             d = self._goal_az - self.az
             if abs(d) < speed * dt:
                 self.az = self._goal_az
@@ -155,3 +157,22 @@ class SimDetector:
 
     def detect(self, frame) -> list[Detection]:
         return self.world.detect()
+
+
+class SimPTZ(PTZBase):
+    """PTZ simulada com a MESMA lógica de envio da real (taxa, watchdog, métricas)."""
+
+    def __init__(self, world: SimWorld) -> None:
+        super().__init__()
+        self.world = world
+        self.limits = (-1.0, 1.0, -1.0, 1.0)
+
+    def _do_move(self, p: float, t: float, z: float) -> None:
+        self.world.set_velocity(p, t, z)
+
+    def _do_stop(self) -> None:
+        self.world.set_velocity(0, 0, 0)
+
+    def _do_status(self) -> None:
+        self.zoom_pos = self.world.zoom
+        self.pos = (self.world.pan / 170.0, (self.world.tilt - 15) / 45.0)

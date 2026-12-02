@@ -10,7 +10,10 @@ import time
 
 from .controller import Detection, PTZController
 from .detector import TargetSelector, make_detector
-from .params import SharedParams
+from collections import deque
+
+from .health import evaluate, worst
+from .params import PRESETS, SharedParams
 from .web import Hub, serve
 
 log = logging.getLogger("ptz")
@@ -46,6 +49,7 @@ def parse_args(argv=None):
                  "humanize", "lead_s"):
         ap.add_argument(f"--{name.replace('_', '-')}", type=float, dest=f"p_{name}")
     ap.add_argument("--no-zoom", action="store_true", help="desliga zoom automático")
+    ap.add_argument("--preset", choices=sorted(PRESETS), help="perfil de movimento inicial")
     return ap.parse_args(argv)
 
 
@@ -55,16 +59,20 @@ def run(args) -> int:
     import cv2
 
     shared = SharedParams()
+    if args.preset:
+        shared.apply_preset(args.preset)
     init = {k[2:]: v for k, v in vars(args).items() if k.startswith("p_") and v is not None}
     if args.no_zoom:
         init["zoom_enabled"] = False
-    shared.update(**init)
+    if init:
+        shared.update(**init)
 
     # ---- fontes: câmera real ou simulada ----
     if args.sim:
-        from .sim import SimDetector, SimSource, SimWorld
+        from .sim import SimDetector, SimPTZ, SimSource, SimWorld
         world = SimWorld()
-        ptz, source, detector = world, SimSource(world), SimDetector(world)
+        ptz, source, detector = SimPTZ(world), SimSource(world), SimDetector(world)
+        ptz.start()
     else:
         if not args.host:
             print("Informe --host (ou use --sim)", file=sys.stderr)
@@ -110,6 +118,7 @@ def run(args) -> int:
         cv2.setMouseCallback("ptz-track", lambda ev, x, y, f, u: ev == cv2.EVENT_LBUTTONDOWN and
                              selector.request_click(x / win["w"], y / win["h"]))
     health_t = 0.0
+    tracked: deque = deque()            # (t, com alvo?) para "tempo com alvo"
     seq, last_t, fps, warned = -1, time.monotonic(), 0.0, 0.0
     try:
         while not stop["v"]:
@@ -151,14 +160,20 @@ def run(args) -> int:
             vis = _overlay(frame, dets, target, cmd, params, fps, p["paused"])
             hub.status.update(state="paused" if p["paused"] else cmd.state, fps=fps,
                               zoom=getattr(ptz, "zoom_pos", 0.0), pan=cmd.pan, tilt=cmd.tilt)
-            if hasattr(ptz, "stats"):
-                st = ptz.stats()
-                hub.status["health"] = st
-                if now - health_t > 30:
-                    health_t = now
-                    if st["cmd"] > 240 or st["rev"] > 20 or st["err"] > 5 or st["lim"] > 10:
-                        log.warning("Câmera sendo exigida demais (60s): %s — aumente --smoothness, "
-                                    "reduza --speed", st)
+            tracked.append((now, cmd.state in ("tracking", "predicting")))
+            while tracked and now - tracked[0][0] > 60:
+                tracked.popleft()
+            st = ptz.stats()
+            st["fps"] = round(fps, 1)
+            st["track"] = round(100 * sum(v for _, v in tracked) / len(tracked))
+            rows = evaluate(st)
+            hub.status["health"] = rows
+            hub.status["health_level"] = worst(rows)
+            if now - health_t > 30:
+                health_t = now
+                bad = [f"{r['label']}={r['value']}{r['unit']}" for r in rows if r["level"] == "bad"]
+                if bad:
+                    log.warning("Saúde da PTZ crítica: %s", ", ".join(bad))
             ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
                 hub.publish(jpg.tobytes())
@@ -198,8 +213,12 @@ def _overlay(frame, dets, target, cmd, p, fps, paused):
                       3 if d is target else 1)
     fx, fy = int(p.frame_x * w), int(p.frame_y * h)
     cv2.drawMarker(img, (fx, fy), (0, 200, 255), cv2.MARKER_CROSS, 20, 1)
+    if cmd.state == "predicting":
+        cv2.rectangle(img, (4, 36), (232, 62), (0, 0, 0), -1)
+        cv2.putText(img, "PREVENDO TRAJETORIA", (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 255), 1)
     txt = f"{'PAUSADO' if paused else cmd.state}  pan {cmd.pan:+.2f} tilt {cmd.tilt:+.2f} zoom {cmd.zoom:+.2f}  {fps:.0f}fps"
-    cv2.putText(img, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
+    (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)
+    cv2.rectangle(img, (4, 4), (16 + tw, 32), (0, 0, 0), -1)
     cv2.putText(img, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
     return img
 
