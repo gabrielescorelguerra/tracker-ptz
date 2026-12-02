@@ -11,7 +11,7 @@ pip install -r requirements.txt
 ## Usar
 
 ```bash
-python -m ptztrack --host 192.168.1.64 --port 80 --user admin --password SENHA
+python -m ptztrack --host 192.168.1.64 --port 2000 --user admin --password SENHA
 # abra http://localhost:8080  (vídeo + sliders ao vivo; clique numa pessoa pra seguir só ela)
 ```
 

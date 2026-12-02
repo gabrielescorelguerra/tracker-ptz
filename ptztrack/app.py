@@ -19,7 +19,7 @@ log = logging.getLogger("ptz")
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(prog="ptz-track", description="Segue pessoas com câmera PTZ via ONVIF")
     ap.add_argument("--host", help="IP da câmera")
-    ap.add_argument("--port", type=int, default=80, help="porta ONVIF (80/8080/2020...)")
+    ap.add_argument("--port", type=int, default=2000, help="porta ONVIF (padrão 2000; outras: 80/8080/2020)")
     ap.add_argument("--user", default=os.environ.get("ONVIF_USER", "admin"))
     ap.add_argument("--password", default=os.environ.get("ONVIF_PASS", ""),
                     help="ou variável ONVIF_PASS")
