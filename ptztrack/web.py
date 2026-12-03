@@ -105,7 +105,7 @@ function health(rows,lv){
 $('v').onclick=e=>{const r=e.target.getBoundingClientRect();post('/api/select',{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height})};
 const STATE={tracking:'seguindo',predicting:'prevendo trajetória',lost:'perdeu o alvo',idle:'procurando',paused:'pausado'};
 setInterval(async()=>{try{const s=await j('/api/status');
- $('st').textContent=`${STATE[s.state]||s.state} · zoom ${s.zoom.toFixed(2)} · pan ${s.pan.toFixed(2)} · tilt ${s.tilt.toFixed(2)}`;
+ $('st').textContent=`${STATE[s.state]||s.state} · alvo: ${s.target||'—'} · zoom ${s.zoom.toFixed(2)} · pan ${s.pan.toFixed(2)} · tilt ${s.tilt.toFixed(2)}`;
  $('pb').textContent=s.paused?'Retomar':'Pausar';
  if(s.health)health(s.health,s.health_level);}catch(e){}},700);
 init();

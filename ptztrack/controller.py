@@ -102,7 +102,9 @@ class _Gate:
         else:
             if a > dz:
                 self.timer += dt
-                if self.timer >= reaction * self.factor:
+                # urgência: quanto mais perto de sair do quadro, mais rápido reage
+                urg = _clamp((a - dz) / 0.3, 0.0, 1.0)
+                if self.timer >= reaction * self.factor * (1 - 0.85 * urg):
                     self.engaged = True
                     self.rel_timer = 0.0
             else:
@@ -133,6 +135,12 @@ class PTZController:
         self.pace = 0.0               # ritmo irregular da mão (modula velocidade)
         self.nudge_in = 3.0           # segundos até a próxima micro-correção
         self.nudge = (0.0, 0.0, 0.0)  # (pan, tilt, tempo restante)
+        self.h_slow = 0.0             # altura filtrada devagar (só para o zoom)
+        self.stable_t = 0.0           # há quanto tempo segue o alvo sem perder
+        self.since_lost = 99.0        # há quanto tempo foi a última perda
+        self.kx = self.ky = 1.0       # ganho adaptativo (cai quando passa do ponto)
+        self.mx = self.my = (0, -99.0)  # (sentido, instante) do último movimento forte por eixo
+        self.t = 0.0
 
     @staticmethod
     def _slew(v: float, des: float, amax: float, dt: float) -> float:
@@ -150,7 +158,12 @@ class PTZController:
                 * _clamp(speed_scale, 0.2, 1.0))
         zmax = _lerp(0.04, 0.5, _clamp(p.zoom_speed, 0, 1))
         amax = _lerp(8.0, 0.5, s)
-        ref = 0.25
+        ref = 0.30
+        # recupera o ganho devagar (~20 s) depois de reduzido por passar do ponto
+        self.kx = min(1.0, self.kx + 0.03 * dt)
+        self.ky = min(1.0, self.ky + 0.03 * dt)
+        self.since_lost += dt
+        self.t += dt
         des_pan = des_tilt = des_zoom = 0.0
         state = "idle"
         err_x = err_y = 0.0
@@ -169,27 +182,40 @@ class PTZController:
                     tau = 0.5
                     k = tau * (1 - math.exp(-self.lost_t / tau))
                     px = self.fcx + self.vx * k
-                    exiting_x = abs(self.vx) > 0.15 or abs(self.fcx - 0.5) > 0.3
-                    exiting_y = abs(self.vy) > 0.15 or abs(self.fcy - 0.5) > 0.3
+                    # Só prevê quando ele realmente SAIU por uma borda: estava perto
+                    # da borda e indo na direção dela (não por uma falha de detecção
+                    # no meio do quadro).
+                    off_x, off_y = self.fcx - 0.5, self.fcy - 0.5
+                    exiting_x = abs(off_x) > 0.3 or (abs(off_x) > 0.2 and abs(self.vx) > 0.2
+                                                     and off_x * self.vx > 0)
+                    exiting_y = abs(off_y) > 0.35 or (abs(off_y) > 0.25 and abs(self.vy) > 0.2
+                                                      and off_y * self.vy > 0)
+                    # não acelera além do que já vinha fazendo (evita disparar pro lado)
+                    cap = max(0.35 * vmax, min(vmax, abs(self.pan) * 1.15))
                     if exiting_x or exiting_y:
                         state = "predicting"
                         if exiting_x:
                             err_x = px - p.frame_x
-                            des_pan = vmax * _clamp(err_x / ref, -1, 1)
+                            des_pan = cap * self.kx * _clamp(err_x / ref, -1, 1)
                         if exiting_y:
                             err_y = self.last_err_y + self.vy * k
-                            des_tilt = -vmax * _clamp(err_y / ref, -1, 1)
+                            des_tilt = -cap * self.ky * _clamp(err_y / ref, -1, 1)
             if p.zoom_enabled and self.have and self.lost_t > p.reacquire_after_s:
                 des_zoom = -0.3 * zmax          # abre devagar pra reencontrar
+            if self.lost_t > 0.3:
+                self.stable_t = 0.0
+                self.since_lost = 0.0
             if self.lost_t > keep:
                 self.have = False
         else:
             if not self.have or self.lost_t > 0.5:
                 self.fcx, self.fcy, self.fh = det.cx, det.cy, det.h
+                self.h_slow = det.h
                 self.vx = self.vy = 0.0
             self.have = True
             self.lost_t = 0.0
             state = "tracking"
+            self.stable_t += dt
 
             tau = s * 0.6
             a = 1.0 if tau < 1e-3 else 1 - math.exp(-dt / tau)
@@ -197,6 +223,9 @@ class PTZController:
             self.fcx += a * (det.cx - self.fcx)
             self.fcy += a * (det.cy - self.fcy)
             self.fh += a * (det.h - self.fh)
+            cut_bottom = det.y2 > 0.97          # corpo cortado embaixo => altura não é confiável
+            if not cut_bottom or det.h > self.h_slow:
+                self.h_slow += (1 - math.exp(-dt / (1.0 + s))) * (det.h - self.h_slow)
             ak = 1 - math.exp(-dt / 0.4)
             self.vx += ak * ((self.fcx - pcx) / dt - self.vx)
             self.vy += ak * ((self.fcy - pcy) / dt - self.vy)
@@ -214,17 +243,33 @@ class PTZController:
             top = self.fcy - self.fh / 2
             aim_y = top + _lerp(0.25, 0.08, w) * self.fh
             frame_y = _lerp(p.frame_y, p.head_y, w)
-            err_x = (self.fcx + lead * self.vx) - p.frame_x + self.noise_x
-            err_y = (aim_y + lead * self.vy) - frame_y + self.noise_y
+            # se está passando do ponto (ganho reduzido), antecipa menos também:
+            # antecipação + latência alta é o que faz a câmera "caçar"
+            err_x = (self.fcx + lead * self.kx ** 2 * self.vx) - p.frame_x + self.noise_x
+            err_y = (aim_y + lead * self.ky ** 2 * self.vy) - frame_y + self.noise_y
             self.last_err_y = err_y
 
             reaction = p.reaction_ms / 1000.0
             ex = self.gx.update(err_x, p.deadzone, reaction, hz, dt)
             ey = self.gy.update(err_y, p.deadzone, reaction, hz, dt)
+            # Passou do ponto? O erro apareceu do lado OPOSTO ao sentido em que a
+            # câmera andava forte há pouco (< 0.5 s, ~latência) => reduz o ganho desse eixo.
+            # Corrige "caça" causada por latência, sem precisar medi-la.
+            if abs(self.pan) > 0.12:
+                self.mx = (1 if self.pan > 0 else -1, self.t)
+            if abs(self.tilt) > 0.12:
+                self.my = (1 if self.tilt > 0 else -1, self.t)
+            if ex and self.t - self.mx[1] < 0.5 and err_x * self.mx[0] < -p.deadzone * 0.5:
+                self.kx = max(0.3, self.kx * 0.75)
+                self.mx = (0, -99.0)
+            # tilt>0 sobe e err_y>0 significa "abaixo": oposto quando têm o mesmo sinal
+            if ey and self.t - self.my[1] < 0.5 and err_y * self.my[0] > p.deadzone * 0.5:
+                self.ky = max(0.3, self.ky * 0.75)
+                self.my = (0, -99.0)
             if ex:
-                des_pan = vmax * _clamp(err_x / ref, -1, 1)
+                des_pan = vmax * self.kx * _clamp(err_x / ref, -1, 1)
             if ey:
-                des_tilt = -vmax * _clamp(err_y / ref, -1, 1)
+                des_tilt = -vmax * self.ky * _clamp(err_y / ref, -1, 1)
 
             # ---- micro-correções (tremor): pequenos ajustes dentro da zona morta ----
             if tr > 0 and not (ex or ey):
@@ -248,12 +293,24 @@ class PTZController:
                 self.nudge = (0.0, 0.0, 0.0)
 
             if p.zoom_enabled:
-                err_z = p.closeness - self.fh
-                if self.gz.update(err_z, p.zoom_deadzone, reaction, hz, dt):
-                    des_zoom = zmax * _clamp(err_z / 0.25, -1, 1)
-                    near_edge = det.x1 < 0.02 or det.x2 > 0.98 or det.y1 < 0.01
-                    if des_zoom > 0 and (abs(err_x) > 0.22 or near_edge):
-                        des_zoom = 0.0          # não aproxima se está descentrada/cortada
+                # Erro em escala logarítmica (proporção), altura filtrada devagar, gate
+                # largo e lento => sem "vai e volta". Aproximar exige situação estável;
+                # afastar é sempre permitido (perder a pessoa é pior).
+                err_z = math.log(max(p.closeness, 0.05) / max(self.h_slow, 0.02))
+                zdz = max(0.15, p.zoom_deadzone * 3)
+                z_react = max(0.8, reaction * 2)
+                if self.gz.update(err_z, zdz, z_react, hz, dt):
+                    des_zoom = zmax * _clamp(err_z / 0.5, -1, 1)
+                    head_cut = det.y1 < 0.02
+                    side_cut = det.x1 < 0.02 or det.x2 > 0.98
+                    calm = abs(self.pan) < 0.35 * vmax and abs(self.tilt) < 0.35 * vmax
+                    ok_in = (self.stable_t > 1.5 and self.since_lost > 4.0 and calm
+                             and abs(err_x) < 0.15 and not cut_bottom and not head_cut
+                             and not side_cut)
+                    if des_zoom > 0:
+                        des_zoom = des_zoom * 0.6 if ok_in else 0.0
+                if det.y1 < 0.01 and (det.y2 > 0.99 or self.h_slow > p.closeness * 1.15):
+                    des_zoom = min(des_zoom, -0.5 * zmax)   # cabeça saindo por cima: abre
             else:
                 self.gz.reset()
 

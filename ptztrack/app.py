@@ -43,6 +43,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-web", action="store_true")
     ap.add_argument("--gui", action="store_true", help="janela OpenCV (clique escolhe pessoa)")
     ap.add_argument("--sim", action="store_true", help="câmera simulada, sem hardware")
+    ap.add_argument("--sim-people", type=int, default=2, help="simulador: quantas pessoas (a 1ª é o alvo)")
+    ap.add_argument("--sim-speed", type=float, default=1.3, help="simulador: velocidade de caminhada (m/s)")
     ap.add_argument("-v", "--verbose", action="store_true")
     # valores iniciais dos parâmetros
     for name in ("closeness", "smoothness", "speed", "zoom_speed", "deadzone", "reaction_ms",
@@ -70,7 +72,7 @@ def run(args) -> int:
     # ---- fontes: câmera real ou simulada ----
     if args.sim:
         from .sim import SimDetector, SimPTZ, SimSource, SimWorld
-        world = SimWorld()
+        world = SimWorld(people=args.sim_people, walk_speed=args.sim_speed)
         ptz, source, detector = SimPTZ(world), SimSource(world), SimDetector(world)
         ptz.start()
     else:
@@ -142,7 +144,7 @@ def run(args) -> int:
                     ptz.home() if hasattr(ptz, "home") else None
 
             dets = detector.detect(frame)
-            target = selector.pick(dets)
+            target = selector.pick(dets, frame=frame)
             p = shared.snapshot()
             params = shared.p
             # processamento lento => câmera mais lenta (evita oscilar/passar do ponto)
@@ -159,6 +161,7 @@ def run(args) -> int:
 
             vis = _overlay(frame, dets, target, cmd, params, fps, p["paused"])
             hub.status.update(state="paused" if p["paused"] else cmd.state, fps=fps,
+                              target=selector.status,
                               zoom=getattr(ptz, "zoom_pos", 0.0), pan=cmd.pan, tilt=cmd.tilt)
             tracked.append((now, cmd.state in ("tracking", "predicting")))
             while tracked and now - tracked[0][0] > 60:

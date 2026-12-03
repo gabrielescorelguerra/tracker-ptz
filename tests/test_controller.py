@@ -25,12 +25,13 @@ def test_direction_signs():
 
 def test_reaction_delay():
     c, p = PTZController(seed=1), Params(humanize=0, reaction_ms=500, smoothness=0)
-    cmd = c.update(0.05, det(0.9, 0.4, 0.55), p)
+    # erro moderado (longe da borda): reação "cheia"
+    cmd = c.update(0.05, det(0.62, 0.4, 0.55), p)
     for _ in range(5):
-        cmd = c.update(0.05, det(0.9, 0.4, 0.55), p)
+        cmd = c.update(0.05, det(0.62, 0.4, 0.55), p)
     assert cmd.pan == 0                                     # ainda reagindo
     for _ in range(15):
-        cmd = c.update(0.05, det(0.9, 0.4, 0.55), p)
+        cmd = c.update(0.05, det(0.62, 0.4, 0.55), p)
     assert cmd.pan > 0
 
 
@@ -167,12 +168,12 @@ def test_humanize_varies_reaction():
             for _ in range(40):              # parado no centro: desengata
                 c.update(0.02, det(0.5, 0.45, 0.5), p)
             n = 0
-            while c.update(0.02, det(0.8, 0.45, 0.5), p).pan == 0 and n < 500:
+            while c.update(0.02, det(0.62, 0.45, 0.5), p).pan == 0 and n < 500:
                 n += 1
             out.append(n)
         return out
     fixed, human = reactions(0.0), reactions(1.0)
-    assert len(set(fixed)) <= 2
+    assert max(fixed) - min(fixed) <= 2         # sem humanização: praticamente fixo
     assert max(human) - min(human) >= 10
 
 
@@ -201,3 +202,59 @@ def test_sim_fast_person_prediction_helps():
                 r.append(w.visible_fraction() > 0.4)
         return statistics.mean(r)
     assert visible(1.5) >= visible(0.0)
+
+
+def _frame_with(people):
+    import numpy as np
+    import cv2
+    img = np.full((360, 640, 3), 60, np.uint8)
+    for d, color in people:
+        cv2.rectangle(img, (int(d.x1 * 640), int(d.y1 * 360)), (int(d.x2 * 640), int(d.y2 * 360)),
+                      color, -1)
+    return img
+
+
+def test_selector_rejects_id_swap_by_clothes():
+    from ptztrack.detector import TargetSelector
+    red, blue = (40, 40, 220), (220, 120, 40)
+    sel = TargetSelector()
+    a = Detection(0.30, 0.2, 0.40, 0.8, track_id=1)
+    b = Detection(0.60, 0.2, 0.70, 0.8, track_id=2)
+    fr = _frame_with([(a, red), (b, blue)])
+    sel.request_click(0.35, 0.5)
+    t = 0.0
+    for _ in range(10):
+        t += 0.05
+        got = sel.pick([a, b], t, frame=fr)
+    assert got is a
+    # o rastreador trocou os IDs: o de vermelho agora é 2, o de azul é 1
+    a2 = Detection(0.42, 0.2, 0.52, 0.8, track_id=2)
+    b2 = Detection(0.50, 0.2, 0.60, 0.8, track_id=1)
+    fr2 = _frame_with([(b2, blue), (a2, red)])
+    got = sel.pick([a2, b2], t + 0.05, frame=fr2)
+    assert got is a2                         # seguiu a roupa, não o ID
+
+
+def test_selector_waits_instead_of_switching_when_clicked():
+    from ptztrack.detector import TargetSelector
+    red, blue = (40, 40, 220), (220, 120, 40)
+    sel = TargetSelector(switch_after_s=2.0)
+    a = Detection(0.30, 0.2, 0.40, 0.8, track_id=1)
+    b = Detection(0.60, 0.2, 0.70, 0.8, track_id=2)
+    sel.request_click(0.35, 0.5)
+    sel.pick([a, b], 0.0, frame=_frame_with([(a, red), (b, blue)]))
+    fr = _frame_with([(b, blue)])           # vermelho sumiu, azul continua
+    for k in range(100):                    # 5 s
+        got = sel.pick([b], 0.05 * (k + 1), frame=fr)
+        assert got is None                  # escolhido por clique: nunca troca sozinho
+
+
+def test_reacts_faster_when_about_to_leave_frame():
+    def frames_to_react(x):
+        p = Params(humanize=0, reaction_ms=600, smoothness=0, zoom_enabled=False)
+        c = PTZController(seed=1)
+        n = 0
+        while c.update(0.02, det(x, 0.45, 0.5), p).pan == 0 and n < 500:
+            n += 1
+        return n
+    assert frames_to_react(0.92) < frames_to_react(0.62) / 2

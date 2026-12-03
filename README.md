@@ -61,8 +61,24 @@ erros ONVIF, fps de processamento e % do tempo com alvo. Os limites são heurís
 
 Se pan/tilt andarem ao contrário: `--invert-pan` / `--invert-tilt`.
 
-### Sem câmera
-`python -m ptztrack --sim` roda um mundo simulado (pessoa andando + PTZ virtual com latência) — bom pra sentir os parâmetros. `pytest` roda os testes do controlador.
+### Sem câmera (simulador)
+```bash
+python -m ptztrack --sim                     # 2 bonecos (o vermelho é o alvo)
+python -m ptztrack --sim --sim-people 3 --sim-speed 3
+```
+Mundo simulado com PTZ virtual (latência, limites) e pessoas que andam, param e se cruzam —
+inclusive com o "rastreador" trocando IDs nos cruzamentos, como acontece de verdade.
+Bom pra sentir os presets/sliders. `pytest` roda os testes.
+
+### Como ele evita perder/trocar de pessoa
+- **Rastreador BoT-SORT com compensação de movimento da câmera** e memória de ~3 s.
+- **Assinatura da roupa** (cor do tronco): se o rastreador trocar os IDs num cruzamento,
+  ele percebe e volta pra pessoa certa; ao reencontrar, só aceita alguém parecido.
+- **Escolhido com clique = nunca troca sozinho.** No automático, só troca após ~6 s sem o alvo.
+- **Zoom estável**: só aproxima com a pessoa centralizada, inteira e seguida há >1,5 s;
+  corpo cortado embaixo não conta como "pessoa pequena"; afastar é sempre permitido.
+- **Anti-caça**: se passou do ponto (latência), reduz o ganho daquele eixo sozinho e recupera devagar.
+- **Urgência**: o atraso "humano" encurta quando a pessoa está saindo do quadro.
 
 ## Segurança
 Cada comando ONVIF leva timeout de 2 s e é renovado enquanto há movimento: se o programa travar, a câmera para sozinha. Ao sair, envia `Stop`.
