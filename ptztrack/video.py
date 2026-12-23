@@ -73,7 +73,7 @@ class FrameSource:
         import cv2
         os.environ.setdefault(
             "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-            "rtsp_transport;tcp|timeout;5000000|fflags;nobuffer|flags;low_delay|max_delay;500000")
+            "rtsp_transport;tcp|timeout;5000000|flags;low_delay|max_delay;500000")
         cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG,
                                [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
         if not cap.isOpened():
@@ -93,7 +93,7 @@ class FrameSource:
         cmd = ["ffmpeg", "-loglevel", "error"]
         if self.hwaccel:
             cmd += ["-hwaccel", self.hwaccel]
-        cmd += ["-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
+        cmd += ["-rtsp_transport", "tcp", "-flags", "low_delay",
                 "-i", self.url, "-an", "-vf", f"scale={w}:{h}",
                 "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=w * h * 3 * 2,
