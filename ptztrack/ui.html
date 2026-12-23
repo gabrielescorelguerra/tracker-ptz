@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PTZ Tracker</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#1c1d21;--card:#26282e;--line:#3a3d45;--txt:#eceef2;--dim:#a4a9b5;--go:#2fae5b;--stop:#d64545;--sel:#3d7bfd;--warn:#f0b429;color-scheme:dark}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.4 system-ui,"Segoe UI",sans-serif}
+main{max-width:1080px;margin:auto;padding:10px;display:grid;gap:10px;align-items:start}
+.col{display:grid;gap:10px;min-width:0}
+@media(min-width:800px){main{grid-template-columns:minmax(0,1.5fr) minmax(300px,1fr)}#top{grid-column:1/-1}}
+section{background:var(--card);border-radius:10px;padding:12px;min-width:0}
+h2{font-size:13px;font-weight:600;color:var(--dim);margin:0 0 8px}
+button{font:inherit;color:var(--txt);background:#33363e;border:1px solid var(--line);border-radius:8px;min-height:42px;padding:6px 10px;cursor:pointer;touch-action:manipulation}
+button:hover{background:#3d414b}button:focus-visible,input:focus-visible,summary:focus-visible,#joy:focus-visible{outline:2px solid var(--sel);outline-offset:2px}
+button.on{background:var(--sel);border-color:var(--sel);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1 1 0;min-width:62px}
+.link{background:none;border:0;color:#9dbcff;min-height:34px;padding:4px 6px}.link:hover{background:#33363e}
+#pv{position:relative;background:#000;border-radius:10px;overflow:hidden;aspect-ratio:16/9;cursor:crosshair}
+#pv img{width:100%;height:100%;object-fit:contain;display:block}
+#pv p{position:absolute;inset:0;display:grid;place-items:center;text-align:center;margin:0;padding:16px;color:var(--dim)}
+#stat{display:flex;gap:8px;align-items:center;min-height:24px;margin-bottom:8px}
+#dot{width:11px;height:11px;border-radius:50%;background:#777;flex:none}
+#go{width:100%;min-height:62px;font-size:21px;font-weight:700;background:var(--go);border-color:var(--go)}
+#go.stop{background:var(--stop);border-color:var(--stop)}
+#msg{display:none;padding:9px 12px;border-radius:8px;background:#4a3a12;color:#ffe3a1}#msg.err{background:#58201f;color:#ffd2d0}#msg.show{display:block}
+#pad{display:flex;gap:18px;justify-content:center;align-items:stretch;touch-action:none;user-select:none;-webkit-user-select:none}
+#joy{position:relative;width:min(56vw,190px);aspect-ratio:1;border-radius:50%;background:radial-gradient(#363a43,#2a2d34);border:2px solid var(--line);touch-action:none;cursor:grab}
+#joy i{position:absolute;color:var(--dim);font-style:normal;font-size:13px;line-height:1}
+#knob,#zk{position:absolute;left:50%;top:50%;border-radius:50%;background:#e4e7ee;box-shadow:0 2px 8px #0008;transform:translate(-50%,-50%);pointer-events:none}
+#knob{width:36%;aspect-ratio:1}
+#zoom{position:relative;width:58px;border-radius:29px;background:#2f3239;border:2px solid var(--line);touch-action:none;cursor:grab;text-align:center;color:var(--dim)}
+#zoom b{position:absolute;left:0;right:0;font-size:20px;line-height:1}
+#zk{width:44px;height:44px}
+.held #knob,.heldz #zk{background:var(--sel)}
+.pos{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}
+.pos span{position:relative;display:grid}.pos button{overflow:hidden;text-overflow:ellipsis}
+.pos .x{position:absolute;right:-6px;top:-6px;min-height:0;width:26px;height:26px;padding:0;border-radius:50%;background:var(--stop);border:0}
+details{background:var(--card);border-radius:10px}summary{padding:12px;cursor:pointer;font-weight:600}details>div{padding:0 12px 12px;display:grid;gap:10px}
+label{display:grid;gap:4px;color:var(--dim);font-size:14px}label b{float:right;color:var(--txt);font-weight:500}
+input[type=range]{width:100%;accent-color:var(--sel);height:26px;margin:0}
+input:not([type=range]):not([type=checkbox]),select{font:inherit;width:100%;min-height:40px;color:var(--txt);background:#1f2126;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.ck{display:flex;gap:10px;align-items:center;color:var(--txt);min-height:32px}.ck input{width:19px;height:19px;accent-color:var(--sel);flex:none}
+.two{display:grid;grid-template-columns:2fr 1fr;gap:8px}
+table{width:100%;border-collapse:collapse;font-size:14px}td{padding:5px 0;border-top:1px solid var(--line)}tr:first-child td{border:0}td:last-child{text-align:right;white-space:nowrap}
+.c{display:inline-block;width:10px;height:10px;border-radius:50%;margin-left:8px;background:#777}.c.ok{background:var(--go)}.c.warn{background:var(--warn)}.c.bad{background:var(--stop)}
+#fr{display:grid;grid-template-columns:repeat(4,1fr)}@media(max-width:400px){#fr{grid-template-columns:1fr 1fr}}
+small{color:var(--dim)}[hidden]{display:none!important}
+</style></head><body>
+<main>
+<div id="top" class="col" style="gap:0"><div id="msg" role="status"></div></div>
+<div class="col">
+ <div id="pv"><img id="img" alt="Imagem da câmera" hidden><p id="ph">Conectando…</p></div>
+ <section>
+  <div id="stat"><span id="dot"></span><span id="st">…</span></div>
+  <button id="go">SEGUIR</button>
+  <small id="hint">Para escolher outra pessoa, clique nela na imagem.</small>
+ </section>
+ <section><h2>Enquadramento</h2><div class="row" id="fr">
+  <button data-v="geral">Aberto</button><button data-v="corpo">Corpo</button><button data-v="meio">Meio corpo</button><button data-v="peito">Peito</button></div>
+  <h2 style="margin-top:12px">Jeito de mover</h2><div class="row" id="sy">
+  <button data-v="suave">Suave</button><button data-v="natural">Natural</button><button data-v="agil">Ágil</button></div>
+ </section>
+</div>
+<div class="col">
+ <section><h2>Controle manual</h2>
+  <div id="pad">
+   <div id="joy" tabindex="0" role="application" aria-label="Joystick: arraste, ou use as setas do teclado"><i style="left:50%;top:7%;transform:translateX(-50%)">▲</i><i style="left:50%;bottom:7%;transform:translateX(-50%)">▼</i><i style="left:7%;top:50%;transform:translateY(-50%)">◀</i><i style="right:7%;top:50%;transform:translateY(-50%)">▶</i><span id="knob"></span></div>
+   <div id="zoom" role="application" aria-label="Zoom: arraste para cima aproxima"><b style="top:10px">+</b><b style="bottom:10px">−</b><span id="zk"></span></div>
+  </div>
+  <label style="margin-top:12px"><span>Velocidade do joystick</span><input type="range" id="joyspeed" min="0.15" max="1.5" step="0.05"></label>
+ </section>
+ <section><h2>Posições salvas</h2><div class="pos" id="pos"></div>
+  <div style="margin-top:6px"><button class="link" id="psave">Salvar posição atual</button><button class="link" id="pedit">Editar</button><button class="link" id="pimp">Importar da câmera</button></div>
+  <div id="pform" class="two" hidden><input id="pname" maxlength="24" placeholder="Nome, ex.: Púlpito" aria-label="Nome da posição"><button id="pok">Salvar</button></div>
+ </section>
+ <details id="cam"><summary>Câmera</summary><div>
+  <button id="disc">Procurar câmeras na rede</button><div id="found" class="col" style="gap:6px"></div>
+  <div class="two"><label>IP da câmera<input id="host" inputmode="decimal" placeholder="192.168.0.100" autocomplete="off"></label><label>Porta<input id="port" inputmode="numeric" value="2000"></label></div>
+  <div class="two" style="grid-template-columns:1fr 1fr"><label>Usuário<input id="user" value="admin" autocomplete="off"></label><label>Senha<input id="pass" type="password" autocomplete="new-password"></label></div>
+  <label id="profl" hidden>Vídeo usado na detecção<select id="prof"></select></label>
+  <button id="conn" class="on">Conectar</button>
+  <div class="row"><button id="sim">Testar sem câmera</button><button id="off">Desconectar</button></div>
+  <div><small>Se um lado sair trocado:</small><div class="row"><button data-inv="pan">Inverter ◀▶</button><button data-inv="tilt">Inverter ▲▼</button><button data-inv="zoom">Inverter zoom</button></div></div>
+  <small>A senha fica gravada só neste computador.</small>
+ </div></details>
+ <details id="adv"><summary>Ajustes finos</summary><div id="sl"></div></details>
+ <details id="hl"><summary>Situação da câmera <span class="c" id="hc"></span></summary><div><table id="ht"></table><small id="dev"></small></div></details>
+ <details id="more"><summary>Celular e programa</summary><div>
+  <label class="ck"><input type="checkbox" id="lan">Permitir controle pelo celular na mesma rede</label>
+  <small id="lanmsg"></small><button id="quit">Fechar o programa</button></div></details>
+</div>
+</main>
+<script>
+const $=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
+let S=null,edit=false,flash=null,flashT=0;
+function toast(m,err){flash={m,err};flashT=Date.now()+5000;msg()}
+function msg(){let m='',e=false;if(flash&&Date.now()<flashT){m=flash.m;e=flash.err}
+ else if(!S){m='Sem contato com o programa. Ele está aberto?';e=true}
+ else if(S.error){m=S.error;e=true}else if(S.notice)m=S.notice;
+ else if(S.cpu&&S.phase==='ok'&&S.fps&&S.fps<10)m='Sem placa NVIDIA em uso: a detecção está lenta e pesa no processador. Rode INSTALAR.bat de novo se o PC tiver uma.';
+ $('#msg').textContent=m;$('#msg').className=(m?'show ':'')+(e?'err':'')}
+async function act(a,quiet){try{const r=await fetch('/api/do',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(a)});
+ const j=await r.json();if(j.error){if(!quiet)toast(j.error,true);return null}if(!quiet)poll(true);return j}catch(e){if(!quiet)toast('Sem contato com o programa',true);return null}}
+
+/* ---------- joystick: segurar = anda, soltar = para e fica parado */
+const J={x:0,y:0,z:0},K={x:0,y:0,z:0},id=Math.random().toString(36).slice(2);let busy=false,moving=false,stopLeft=0;
+const cl=v=>Math.max(-1,Math.min(1,v));
+function val(){return{x:cl(J.x+K.x),y:cl(J.y+K.y),z:cl(J.z+K.z)}}
+async function pump(force){const v=val(),on=v.x||v.y||v.z;if(on){moving=true;stopLeft=2}else if(!moving&&!force)return;
+ if(busy&&on)return;if(!on&&--stopLeft<=0)moving=false;
+ busy=true;try{await fetch('/api/do',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({a:'joy',id,n:Date.now(),...v})}).then(async r=>{if(!r.ok&&on)toast((await r.json()).error,true)})}catch(e){}busy=false}
+setInterval(pump,110);
+function drag(el,fn,cls){let p=null;const up=e=>{if(p===null||e&&e.pointerId!==p)return;p=null;document.body.classList.remove(cls);fn(0,0);pump(true)};
+ const mv=e=>{if(e.pointerId!==p)return;const r=el.getBoundingClientRect();fn((e.clientX-r.left-r.width/2)/(r.width/2),(e.clientY-r.top-r.height/2)/(r.height/2))};
+ el.addEventListener('pointerdown',e=>{if(p!==null)return;p=e.pointerId;el.setPointerCapture(p);document.body.classList.add(cls);mv(e);pump(true);el.focus&&el.focus({preventScroll:true});e.preventDefault()});
+ el.addEventListener('pointermove',mv);for(const n of['pointerup','pointercancel','lostpointercapture'])el.addEventListener(n,up);addEventListener('blur',()=>up())}
+const dead=v=>Math.abs(v)<.1?0:(v-Math.sign(v)*.1)/.9;
+drag($('#joy'),(x,y)=>{x/=.7;y/=.7;const d=Math.hypot(x,y);if(d>1){x/=d;y/=d}J.x=dead(x);J.y=-dead(y);knob()},'held');
+drag($('#zoom'),(x,y)=>{y=cl(y/.68);J.z=-dead(y);knob()},'heldz');
+function knob(){const v=val();$('#knob').style.left=50+v.x*32+'%';$('#knob').style.top=50-v.y*32+'%';$('#zk').style.top=50-v.z*34+'%'}
+const keys={ArrowLeft:['x',-1],ArrowRight:['x',1],ArrowUp:['y',1],ArrowDown:['y',-1],'+':['z',1],'=':['z',1],'-':['z',-1]},down={};
+function kset(){K.x=K.y=K.z=0;for(const k in down){const[a,v]=keys[k];K[a]+=v*.75}knob()}
+addEventListener('keydown',e=>{if(!keys[e.key]||/INPUT|SELECT/.test(e.target.tagName))return;e.preventDefault();if(!down[e.key]){down[e.key]=1;kset();pump(true)}});
+addEventListener('keyup',e=>{if(down[e.key]){delete down[e.key];kset();pump(true)}});
+addEventListener('blur',()=>{for(const k in down)delete down[k];kset();pump(true)});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){for(const k in down)delete down[k];kset();J.x=J.y=J.z=0;knob();pump(true)}});
+
+/* ---------- botões */
+$('#go').onclick=()=>act({a:S&&S.mode==='auto'?'parar':'seguir'});
+$('#pv').onclick=e=>{const r=$('#img').getBoundingClientRect(),nw=$('#img').naturalWidth,nh=$('#img').naturalHeight;if(!nw)return;
+ const s=Math.min(r.width/nw,r.height/nh);act({a:'select',x:.5+(e.clientX-r.left-r.width/2)/(nw*s),y:.5+(e.clientY-r.top-r.height/2)/(nh*s)})};
+$$('#fr button').forEach(b=>b.onclick=()=>act({a:'framing',v:b.dataset.v}));
+$$('#sy button').forEach(b=>b.onclick=()=>act({a:'style',v:b.dataset.v}));
+$$('[data-inv]').forEach(b=>b.onclick=()=>act({a:'invert',v:b.dataset.inv}));
+$('#joyspeed').onchange=e=>act({a:'params',v:{joy_speed:+e.target.value}});
+$('#psave').onclick=()=>{$('#pform').hidden=!$('#pform').hidden;$('#pname').focus()};
+const savePos=async()=>{if(await act({a:'save_pos',name:$('#pname').value})){$('#pname').value='';$('#pform').hidden=true}};
+$('#pok').onclick=savePos;$('#pname').onkeydown=e=>{if(e.key==='Enter')savePos()};
+$('#pedit').onclick=()=>{edit=!edit;$('#pedit').textContent=edit?'Pronto':'Editar';posKey='';draw()};
+$('#pimp').onclick=()=>act({a:'import_pos'});
+$('#conn').onclick=async()=>{const v={kind:'onvif',host:$('#host').value,port:$('#port').value,user:$('#user').value,password:$('#pass').value};
+ if(await act({a:'camera',v})){$('#pass').value='';dirty=false;camOpen=0}};
+$('#prof').onchange=e=>act({a:'camera',v:{kind:'onvif',host:S.camera.host,port:S.camera.port,user:S.camera.user,rtsp:S.camera.rtsp,profile:+e.target.value}});
+$('#sim').onclick=()=>act({a:'camera',v:{kind:'sim'}});$('#off').onclick=()=>act({a:'disconnect'});
+$('#quit').onclick=async()=>{if(await act({a:'quit'},true))toast('Programa fechado')};
+$('#lan').onchange=e=>act({a:'lan',v:e.target.checked});
+$('#disc').onclick=async e=>{const b=e.target;b.disabled=true;b.textContent='Procurando…';const r=await act({a:'discover'});b.disabled=false;b.textContent='Procurar câmeras na rede';
+ const f=$('#found');f.replaceChildren();if(!r)return;if(!r.found.length)f.textContent='Nenhuma respondeu. Digite o IP abaixo.';
+ for(const c of r.found){const n=document.createElement('button');n.textContent=`${c.name} · ${c.host}:${c.port}`;n.onclick=()=>{$('#host').value=c.host;$('#port').value=c.port;dirty=true;$('#pass').focus()};f.append(n)}};
+let dirty=false;for(const i of['#host','#port','#user'])$(i).oninput=()=>dirty=true;
+
+/* ---------- ajustes finos */
+const pc=v=>Math.round(v*100)+'%',sg=v=>v.toFixed(1).replace('.',',')+' s';
+const SL=[['framing','Tamanho da pessoa',.3,3,.05,pc],['offset_x','Posição horizontal na tela',-.3,.3,.01,pc],['offset_y','Posição vertical na tela',-.25,.25,.01,pc],['smooth','Suavidade',0,1,.05,pc],['speed','Velocidade máxima',.08,1.2,.02,pc],['deadzone','Quanto ele anda sem a câmera mexer',.02,.2,.005,pc],['reaction','Tempo de reação',0,1.5,.05,sg],['human','Variação humana',0,1,.05,pc],['lost_wait','Se sumir, espera antes de abrir o plano',1,30,1,sg]];
+for(const[k,n,a,b,s,f]of SL){const l=document.createElement('label');l.innerHTML=`<span>${n}<b></b></span><input type=range min=${a} max=${b} step=${s}>`;const i=l.querySelector('input'),o=l.querySelector('b');i.id='s_'+k;
+ i.oninput=()=>o.textContent=f(+i.value);i.onchange=()=>act({a:'params',v:{[k]:+i.value}});l._set=v=>{if(document.activeElement!==i||!i.matches(':active')){i.value=v;o.textContent=f(v)}};$('#sl').append(l)}
+for(const[k,n]of[['zoom_auto','Zoom automático'],['lost_wide','Se sumir, abrir o plano e procurar']]){const l=document.createElement('label');l.className='ck';l.innerHTML=`<input type=checkbox>${n}`;const i=l.querySelector('input');i.onchange=()=>act({a:'params',v:{[k]:i.checked}});l._k=k;l._set=v=>i.checked=v;$('#sl').append(l)}
+
+/* ---------- estado */
+let posKey='',camOpen=0,vid=false,profKey='';
+const TXT={seguindo:'Seguindo',parado:'Seguindo (bem enquadrado)',perdido:'Sumiu de cena, esperando ele voltar',abrindo:'Sumiu de cena, abrindo o plano',procurando:'Sumiu de cena, procurando'};
+const PH={sem_camera:'Nenhuma câmera conectada.\nAbra “Câmera” para configurar, ou teste sem câmera.',conectando:'Conectando na câmera…',sem_video:'Aguardando o vídeo da câmera…',erro:'Não consegui conectar'};
+function draw(){msg();if(!S)return;const s=S,auto=s.mode==='auto',ok=s.phase==='ok';
+ $('#go').textContent=auto?'PARAR DE SEGUIR':'SEGUIR';$('#go').classList.toggle('stop',auto);$('#go').disabled=!auto&&!ok;
+ let t,c='#777';if(!ok){t=(PH[s.phase]||'').split('\n')[0]}else if(!s.detector){t='Carregando detecção de pessoas…';c='#f0b429'}
+ else if(auto){t=s.waiting?'Esperando alguém aparecer em cena':TXT[s.state]||s.state;c=/seguindo|parado/.test(s.state)&&!s.waiting?'#2fae5b':'#f0b429'}else{t='Manual';c='#3d7bfd'}
+ $('#st').textContent=t;$('#dot').style.background=c;
+ $('#ph').textContent=PH[s.phase]||'';$('#ph').hidden=ok;$('#ph').style.whiteSpace='pre-line';
+ if(ok!==vid){vid=ok;$('#img').hidden=!ok;if(ok)$('#img').src='/video?'+Date.now();else $('#img').removeAttribute('src')}
+ $$('#fr button').forEach(b=>b.classList.toggle('on',b.dataset.v===s.framing));$$('#sy button').forEach(b=>b.classList.toggle('on',b.dataset.v===s.style));
+ if(!$('#joyspeed').matches(':active'))$('#joyspeed').value=s.joy_speed;
+ SL.forEach(([k])=>$('#s_'+k).closest('label')._set(s.params[k]));$$('#sl .ck').forEach(l=>l._set(s.params[l._k]));
+ const pk=JSON.stringify([s.positions,edit]);if(pk!==posKey){posKey=pk;const p=$('#pos');p.replaceChildren();
+  s.positions.forEach((n,i)=>{const w=document.createElement('span'),b=document.createElement('button');b.textContent=n;b.onclick=()=>act({a:'goto',i});w.append(b);
+   if(edit){const x=document.createElement('button');x.className='x';x.textContent='×';x.setAttribute('aria-label','Tirar '+n);x.onclick=()=>act({a:'del_pos',i});w.append(x)}p.append(w)});
+  if(!s.positions.length){const e=document.createElement('small');e.style.gridColumn='1/-1';e.textContent='Aponte a câmera para um lugar e salve. Depois é um clique para voltar.';p.append(e)}}
+ if(!dirty&&s.camera.host&&!$('#cam').contains(document.activeElement)){$('#host').value=s.camera.host;$('#port').value=s.camera.port;$('#user').value=s.camera.user}
+ $('#pass').placeholder=s.camera.has_password?'(já salva)':'';
+ if(!camOpen&&/sem_camera|erro/.test(s.phase)){$('#cam').open=true;camOpen=1}
+ const k=JSON.stringify([s.profiles,s.camera.profile]);if(k!==profKey){profKey=k;$('#profl').hidden=s.profiles.length<2;$('#prof').replaceChildren(...s.profiles.map((n,i)=>new Option(n,i)));
+  $('#prof').selectedIndex=s.camera.profile==null?-1:s.camera.profile}
+ const H=$('#ht');H.replaceChildren(...s.health.map(h=>{const r=document.createElement('tr'),a=document.createElement('td'),b=document.createElement('td'),d=document.createElement('span');a.textContent=h.n;r.title=h.tip;b.textContent=h.v;d.className='c '+h.c;b.append(d);r.append(a,b);return r}));
+ $('#hc').className='c '+(['bad','warn','ok'].find(c=>s.health.some(h=>h.c===c))||'');
+ $('#dev').textContent=s.detector?'Detecção rodando em: '+s.detector:'';
+ $('#lan').checked=s.lan;$('#lanmsg').textContent=s.lan!==s.lan_on?'Feche e abra o programa para valer.':s.lan_url?'No celular, abra: '+s.lan_url:'';}
+let pollT;async function poll(now){clearTimeout(pollT);try{const r=await fetch('/api/state');if(!r.ok)throw 0;S=await r.json()}catch(e){S=null;vid=false}draw();pollT=setTimeout(poll,document.hidden?2000:400)}
+$('#img').onerror=()=>{vid=false};
+poll();
+</script></body></html>

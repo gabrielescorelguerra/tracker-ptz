@@ -1,253 +1,297 @@
-"""Mundo simulado: pessoa andando + câmera PTZ virtual (com latência).
+"""Câmera PTZ virtual, para treinar e testar sem hardware.
 
-Serve pra testar/ajustar o controlador sem hardware (`--sim`) e nos testes.
+  --sim            altar desenhado com pessoas andando
+  --video culto.mp4  PTZ virtual DENTRO de um vídeo gravado (usa a detecção de verdade)
+
+A câmera virtual imita os defeitos das reais: atraso, inércia e velocidade mínima.
 """
 from __future__ import annotations
 
 import math
 import random
+import threading
 import time
 from collections import deque
-from typing import Optional
 
+import cv2
 import numpy as np
 
-from .controller import Detection
 from .onvif_ptz import PTZBase
+from .vision import Person
 
 
-class _Walker:
-    """Pessoa andando de um ponto a outro, parando às vezes."""
+class VirtualCamera:
+    """Janela móvel sobre um cenário largo. Posição/tamanho em frações do cenário."""
 
-    def __init__(self, rng: random.Random, az: float, dist: float, speed: float,
-                 shirt: tuple, pants: tuple) -> None:
-        self.rng = rng
-        self.az, self.dist, self.speed = az, dist, speed
-        self.goal_az, self.goal_dist, self.pause = rng.uniform(-35, 35), dist, 0.0
-        self.shirt, self.pants = shirt, pants
-
-    def step(self, dt: float) -> None:
-        if self.pause > 0:
-            self.pause -= dt
-        else:
-            sp = math.degrees(self.speed / self.dist)
-            d = self.goal_az - self.az
-            if abs(d) < sp * dt:
-                self.az = self.goal_az
-                self.pause = self.rng.uniform(1.0, 3.0)
-                self.goal_az = self.rng.uniform(-35, 35)
-                self.goal_dist = self.rng.uniform(4.0, 10.0)
-            else:
-                self.az += math.copysign(sp * dt, d)
-        self.dist += (self.goal_dist - self.dist) * min(1.0, 0.4 * dt)
-
-
-# camisa / calça (BGR) — o alvo é o primeiro
-_CLOTHES = [((60, 90, 200), (70, 50, 40)), ((200, 120, 40), (40, 40, 40)),
-            ((60, 170, 60), (90, 80, 60)), ((40, 200, 220), (60, 60, 90))]
-
-
-class SimWorld:
-    """Câmera PTZ virtual + pessoas. A pessoa 0 é o "alvo" usado nas métricas."""
-
-    def __init__(self, seed: int = 0, aspect: float = 16 / 9, fov0: float = 60.0,
-                 pan_rate: float = 45.0, tilt_rate: float = 30.0, zoom_rate: float = 0.5,
-                 latency: float = 0.15, walk_speed: float = 1.3, people: int = 1,
-                 id_swap: float = 0.3) -> None:
-        self.rng = random.Random(seed)
-        self.aspect, self.fov0 = aspect, fov0
-        self.pan_rate, self.tilt_rate, self.zoom_rate = pan_rate, tilt_rate, zoom_rate
-        self.latency = latency
-        self.walk_speed = walk_speed
-        self.id_swap = id_swap          # chance de o "rastreador" trocar IDs num cruzamento
-        self.pan = self.tilt = 0.0
-        self.zoom = 0.0                 # 0..1
+    def __init__(self, view: float = 0.4, max_mag: float = 8.0, gain=(0.75, 0.9, 0.45),
+                 lag: float = 0.35, inertia: float = 0.12, min_speed: float = 0.0,
+                 invert_pan: bool = False, x: float = 0.5, y: float = 0.5, aspect_fix: float = 1.0) -> None:
+        self.view, self.max_mag, self.gain = view, max_mag, gain
+        self.lag, self.inertia, self.min_speed = lag, inertia, min_speed
+        self.inv = -1 if invert_pan else 1
+        self.x, self.y, self.mag = x, y, 1.0
+        self.afix = aspect_fix              # altura da janela / largura (em frações do cenário)
         self.t = 0.0
-        self._cmds: deque = deque()
-        self._cur = (0.0, 0.0, 0.0)
-        self.cam_h = 1.5
-        self.people = []
-        for k in range(max(1, people)):
-            shirt, pants = _CLOTHES[k % len(_CLOTHES)]
-            az = 0.0 if k == 0 else self.rng.uniform(-30, 30)
-            dist = 6.0 if k == 0 else self.rng.uniform(4.5, 9.0)
-            spd = walk_speed if k == 0 else walk_speed * self.rng.uniform(0.6, 1.2)
-            self.people.append(_Walker(self.rng, az, dist, spd, shirt, pants))
-        self.people[0].goal_az = 20.0
-        self.ids = list(range(1, len(self.people) + 1))   # id "do rastreador" de cada pessoa
-        self._overlap = set()
+        self.cmds: deque = deque()
+        self.u, self.v = (0.0, 0.0, 0.0), [0.0, 0.0, 0.0]
+        self.goto = None
 
-    # compat: atributos da pessoa-alvo
-    @property
-    def az(self) -> float:
-        return self.people[0].az
+    def command(self, u) -> None:
+        self.cmds.append((self.t + self.lag, tuple(u)))
 
-    @property
-    def dist(self) -> float:
-        return self.people[0].dist
-
-    # --- interface "PTZ" ---
-    @property
-    def zoom_pos(self) -> float:
-        return self.zoom
-
-    def set_velocity(self, p: float, t: float, z: float) -> None:
-        self._cmds.append((self.t + self.latency, (p, t, z)))
-
-    def stop(self) -> None:
-        self.set_velocity(0, 0, 0)
-
-    # --- física ---
     def step(self, dt: float) -> None:
         self.t += dt
-        while self._cmds and self._cmds[0][0] <= self.t:
-            self._cur = self._cmds.popleft()[1]
-        p, t, z = self._cur
-        self.pan = max(-170, min(170, self.pan + p * self.pan_rate * dt))
-        self.tilt = max(-30, min(60, self.tilt + t * self.tilt_rate * dt))
-        self.zoom = max(0.0, min(1.0, self.zoom + z * self.zoom_rate * dt))
-        for w in self.people:
-            w.step(dt)
+        while self.cmds and self.cmds[0][0] <= self.t:
+            u = self.cmds.popleft()[1]
+            self.goto, self.u = (u[1], (0.0, 0.0, 0.0)) if u[0] == "goto" else (None, u)
+        if self.goto:
+            for i, k in enumerate(("x", "y")):
+                d = self.goto[i] - getattr(self, k)
+                setattr(self, k, getattr(self, k) + max(-0.3 * dt, min(0.3 * dt, d)))
+            self.mag *= math.exp(max(-0.6 * dt, min(0.6 * dt, math.log(self.goto[2] / self.mag))))
+        a = 1 - math.exp(-dt / max(self.inertia, 1e-3))
+        for i in range(3):
+            want = self.u[i] if abs(self.u[i]) >= self.min_speed else 0.0
+            self.v[i] += a * (want - self.v[i])
+        w, h = self.view, self.view * self.afix       # velocidade angular não depende do zoom
+        self.x += self.inv * self.v[0] * self.gain[0] * w * dt
+        self.y -= self.v[1] * self.gain[1] * h * dt
+        self.mag = max(1.0, min(self.max_mag, self.mag * math.exp(self.v[2] * self.gain[2] * dt)))
+        w, h = self.size()
+        self.x = max(w / 2, min(1 - w / 2, self.x))
+        self.y = max(h / 2, min(1 - h / 2, self.y))
 
-    # --- câmera ---
-    def fov(self) -> tuple[float, float]:
-        fh = self.fov0 / (1 + 7 * self.zoom)
-        return fh, fh / self.aspect
+    def size(self):
+        return self.view / self.mag, self.view * self.afix / self.mag
 
-    def box(self, k: int = 0) -> Detection:
-        w = self.people[k]
-        fh, fv = self.fov()
-        ang_h = math.degrees(2 * math.atan(0.85 / w.dist))
-        el = math.degrees(math.atan((0.9 - self.cam_h) / w.dist))
-        cx = 0.5 + (w.az - self.pan) / fh
-        cy = 0.5 - (el - self.tilt) / fv
-        h = ang_h / fv
-        bw = 0.35 * ang_h / fh
-        return Detection(cx - bw / 2, cy - h / 2, cx + bw / 2, cy + h / 2)
+    def to_view(self, x, y):
+        w, h = self.size()
+        return (x - self.x) / w + 0.5, (y - self.y) / h + 0.5
 
-    def truth(self) -> Detection:
-        return self.box(0)
+    def crop(self, img, out=(640, 360)):
+        H, W = img.shape[:2]
+        w, h = self.size()
+        sx, sy = out[0] / (w * W), out[1] / (h * H)
+        m = np.float32([[sx, 0, out[0] / 2 - self.x * W * sx], [0, sy, out[1] / 2 - self.y * H * sy]])
+        return cv2.warpAffine(img, m, out, flags=cv2.INTER_AREA if sx < 1 else cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REPLICATE)
 
-    @staticmethod
-    def _visible(d: Detection) -> float:
-        ix = max(0.0, min(1.0, d.x2) - max(0.0, d.x1))
-        iy = max(0.0, min(1.0, d.y2) - max(0.0, d.y1))
-        area = (d.x2 - d.x1) * (d.y2 - d.y1)
-        return ix * iy / area if area > 0 else 0.0
 
-    def visible_fraction(self) -> float:
-        return self._visible(self.truth())
+class Walker:
+    """Prega parado, gesticula, atravessa o altar de vez em quando."""
 
-    def _occluded(self, k: int, boxes: list) -> bool:
-        """Escondido atrás de alguém mais perto (mais de 60% coberto)."""
-        a = boxes[k]
-        for j, b in enumerate(boxes):
-            if j == k or self.people[j].dist >= self.people[k].dist:
+    def __init__(self, rng, x, height=0.30, speed=0.035, shirt=(60, 60, 60), lo=0.12, hi=0.88) -> None:
+        self.rng, self.x, self.h, self.speed = rng, x, height, speed
+        self.shirt, self.lo, self.hi = shirt, lo, hi
+        self.goal, self.wait, self.v = x, rng.uniform(1, 4), 0.0
+        self.t = rng.uniform(0, 9)
+        self.hidden = False
+
+    def step(self, dt) -> None:
+        self.t += dt
+        if self.wait > 0:
+            self.wait -= dt
+            want = 0.0
+            if self.wait <= 0:
+                self.goal = self.rng.uniform(self.lo, self.hi)
+        else:
+            d = self.goal - self.x
+            want = math.copysign(self.speed, d)
+            if abs(d) < 0.006:
+                self.wait, want = self.rng.uniform(2, 7), 0.0
+        self.v += (want - self.v) * min(1, dt * 5)
+        self.x += self.v * dt
+
+    def boxes(self, floor=0.80):
+        sway = 0.0012 * math.sin(self.t * 1.7)
+        arm = 0.5 + 0.5 * max(0.0, math.sin(self.t * 0.9)) ** 4
+        return self.x + sway, floor, self.h, arm
+
+
+_SHIRTS = [(40, 40, 150), (120, 80, 30), (50, 120, 50), (150, 150, 160)]
+
+
+class StageWorld:
+    """Altar desenhado. A pessoa 0 é o ministro; o púlpito esconde as pernas dele."""
+
+    ASPECT = 2.2
+
+    def __init__(self, people: int = 3, seed: int = 0, speed: float = 0.035, **cam) -> None:
+        self.rng = random.Random(seed)
+        cam.setdefault("aspect_fix", self.ASPECT * 9 / 16)
+        self.cam = VirtualCamera(y=0.62, **cam)
+        self.people = [Walker(self.rng, 0.5 if i == 0 else self.rng.uniform(0.2, 0.8),
+                              0.30 if i == 0 else self.rng.uniform(0.26, 0.29),
+                              speed if i == 0 else speed * 0.8, _SHIRTS[i % 4]) for i in range(max(1, people))]
+        self.pulpit = 0.5
+        self.bg = None
+
+    def background(self):
+        if self.bg is None:
+            H, W = 1000, int(1000 * self.ASPECT)
+            r = np.random.default_rng(1)
+            im = np.full((H, W, 3), (62, 52, 48), np.uint8)
+            for k in range(0, W, 110):
+                c = int(r.integers(-12, 14))
+                cv2.rectangle(im, (k, 0), (k + 104, 770), (72 + c, 60 + c, 54 + c), -1)
+            for _ in range(160):
+                x, y = int(r.integers(0, W)), int(r.integers(0, 760))
+                c = tuple(int(v) for v in r.integers(50, 150, 3))
+                cv2.rectangle(im, (x, y), (x + int(r.integers(6, 34)), y + int(r.integers(6, 34))), c, -1)
+            cv2.rectangle(im, (0, 770), (W, H), (58, 74, 96), -1)
+            for k in range(0, W, 60):
+                cv2.line(im, (k, 770), (int(W / 2 + (k - W / 2) * 1.7), H), (45, 58, 78), 2)
+            cv2.rectangle(im, (W // 2 - 14, 150), (W // 2 + 14, 430), (150, 190, 215), -1)
+            cv2.rectangle(im, (W // 2 - 80, 220), (W // 2 + 80, 246), (150, 190, 215), -1)
+            self.bg = im
+        return self.bg
+
+    def step(self, dt) -> None:
+        self.cam.step(dt)
+        for p in self.people:
+            p.step(dt)
+
+    def _geom(self, p):
+        x, floor, h, arm = p.boxes()
+        w = h * (0.24 + 0.16 * (arm - 0.5)) / self.ASPECT * 1.6
+        return x - w / 2, floor - h, x + w / 2, floor
+
+    def frame(self):
+        im = self.background().copy()
+        H, W = im.shape[:2]
+        for p in reversed(self.people):
+            if p.hidden:
                 continue
-            ix = max(0.0, min(a.x2, b.x2) - max(a.x1, b.x1))
-            if ix / max(a.x2 - a.x1, 1e-6) > 0.6:
-                return True
-        return False
+            x, floor, h, arm = p.boxes()
+            X, B, S = x * W, floor * H, h * H
+            q = lambda dx, dy: (int(X + dx * S), int(B - dy * S))
+            cv2.rectangle(im, q(-0.09, 0.50), q(0.09, 0.0), (35, 32, 30), -1)
+            cv2.rectangle(im, q(-0.12, 0.83), q(0.12, 0.46), p.shirt, -1)
+            reach = 0.14 + 0.16 * (arm - 0.5) * 2
+            for sgn in (-1, 1):
+                cv2.line(im, q(0.11 * sgn, 0.79), q(reach * sgn, 0.55 + 0.35 * (arm - 0.5) * 2), p.shirt, max(2, int(0.06 * S)))
+            cv2.circle(im, q(0, 0.92), int(0.075 * S), (150, 180, 215), -1)
+            cv2.ellipse(im, q(0, 0.945), (int(0.078 * S), int(0.055 * S)), 0, 180, 360, (30, 40, 50), -1)
+        cv2.rectangle(im, (int((self.pulpit - .028) * W), int(.67 * H)), (int((self.pulpit + .028) * W), int(.81 * H)), (40, 70, 110), -1)
+        return self.cam.crop(im)
 
-    def detect(self, noise: float = 0.004, dropout: float = 0.03) -> list[Detection]:
-        boxes = [self.box(k) for k in range(len(self.people))]
-        # simula erro do rastreador: ao se cruzarem, às vezes os IDs são trocados
-        for a in range(len(boxes)):
-            for b in range(a + 1, len(boxes)):
-                close = abs(boxes[a].cx - boxes[b].cx) < 0.6 * (boxes[a].x2 - boxes[a].x1)
-                if close and (a, b) not in self._overlap:
-                    self._overlap.add((a, b))
-                    if self.rng.random() < self.id_swap:
-                        self.ids[a], self.ids[b] = self.ids[b], self.ids[a]
-                elif not close:
-                    self._overlap.discard((a, b))
-        out = []
+    def detect(self, noise=0.004, drop=0.03) -> list:
+        """Imita o detector de pose: ruído, falhas, pessoas escondidas."""
+        out, taken = [], []
         g = self.rng.gauss
-        for k, d in enumerate(boxes):
-            if self._visible(d) < 0.4 or self.rng.random() < dropout or self._occluded(k, boxes):
+        for p in self.people:
+            if p.hidden:
                 continue
-            out.append(Detection(max(0.0, d.x1 + g(0, noise)), max(0.0, d.y1 + g(0, noise)),
-                                 min(1.0, d.x2 + g(0, noise)), min(1.0, d.y2 + g(0, noise)),
-                                 0.9, self.ids[k]))
+            x1, y1, x2, y2 = self._geom(p)
+            if any(abs((x1 + x2) / 2 - c) < 0.35 * (x2 - x1) for c in taken):
+                continue                        # coberto por quem está na frente
+            taken.append((x1 + x2) / 2)
+            (a, b), (c, d) = self.cam.to_view(x1, y1), self.cam.to_view(x2, y2)
+            full = d - b
+            cx = (a + c) / 2
+            if not -0.02 < cx < 1.02 or b > 0.9 or d < 0.1 or self.rng.random() < drop:
+                continue
+            n = noise + 0.008 * full
+            behind = abs((x1 + x2) / 2 - self.pulpit) < 0.03
+            q = Person(max(0, a + g(0, n)), max(0, b + g(0, n)), min(1, c + g(0, n)),
+                       min(1, (b + 0.55 * full if behind else d) + g(0, n)), 0.9)
+            q.ax, q.eye_y = cx + g(0, n), b + 0.08 * full + g(0, n)
+            q.body_h = full * (1 + g(0, 0.05))
+            out.append(q)
         return out
 
-    def render(self, w: int = 960) -> np.ndarray:
-        import cv2
-        h = int(w / self.aspect)
-        fh, fv = self.fov()
-        img = np.zeros((h, w, 3), np.uint8)
-        img[:] = (70, 60, 50)
-        step = 10
-        a0 = math.floor((self.pan - fh / 2) / step) * step
-        for a in np.arange(a0, self.pan + fh / 2 + step, step):
-            x = int((0.5 + (a - self.pan) / fh) * w)
-            cv2.line(img, (x, 0), (x, h), (110, 100, 90), 1)
-        e0 = math.floor((self.tilt - fv / 2) / step) * step
-        for e in np.arange(e0, self.tilt + fv / 2 + step, step):
-            y = int((0.5 - (e - self.tilt) / fv) * h)
-            cv2.line(img, (0, y), (w, y), (110, 100, 90), 1)
-        # mais longe primeiro (quem está perto fica na frente)
-        for k in sorted(range(len(self.people)), key=lambda k: -self.people[k].dist):
-            pw = self.people[k]
-            d = self.box(k)
-            x1, y1, x2, y2 = int(d.x1 * w), int(d.y1 * h), int(d.x2 * w), int(d.y2 * h)
-            ph = y2 - y1
-            bw = x2 - x1
-            cv2.rectangle(img, (x1, y1 + int(0.55 * ph)), (x2, y2), pw.pants, -1)
-            cv2.rectangle(img, (x1, y1 + int(0.18 * ph)), (x2, y1 + int(0.55 * ph)), pw.shirt, -1)
-            cv2.circle(img, ((x1 + x2) // 2, y1 + int(0.09 * ph)), max(3, int(0.28 * bw)),
-                       (170, 200, 230), -1)
-        return img
+    def target_view(self):
+        x1, y1, x2, y2 = self._geom(self.people[0])
+        cx, top = self.cam.to_view((x1 + x2) / 2, y1)
+        return cx, top, self.cam.to_view(0, y2)[1] - top
+
+
+class StageDetector:
+    device, device_name = "sim", "simulador"
+
+    def __init__(self, world) -> None:
+        self.world = world
+
+    def detect(self, frame):
+        return self.world.detect()
+
+
+class VideoWorld:
+    """PTZ virtual recortando um vídeo gravado (em loop)."""
+
+    def __init__(self, path: str, **cam) -> None:
+        self.cap = cv2.VideoCapture(path)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"não consegui abrir o vídeo {path}")
+        self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 25
+        w, h = self.cap.get(3), self.cap.get(4)
+        cam.setdefault("view", 0.6)
+        cam.setdefault("max_mag", 4.0)
+        self.cam = VirtualCamera(aspect_fix=(w / h) * 9 / 16, **cam)
+        self.acc, self.img = 1.0, None
+
+    def step(self, dt) -> None:
+        self.cam.step(dt)
+        self.acc += dt * self.fps
+        while self.acc >= 1:
+            self.acc -= 1
+            ok, im = self.cap.read()
+            if not ok:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ok, im = self.cap.read()
+            if ok:
+                self.img = im
+
+    def frame(self):
+        return self.cam.crop(self.img)
 
 
 class SimSource:
     """Mesma interface do FrameSource, em tempo real."""
+    error = ""
 
-    def __init__(self, world: SimWorld, fps: float = 20.0) -> None:
+    def __init__(self, world, fps: float = 20.0) -> None:
         self.world, self.fps = world, fps
-        self._last = time.monotonic()
-        self._seq = 0
+        self.last, self.seq = time.monotonic(), 0
+        self.lock = threading.Lock()
 
-    def start(self) -> None:
-        pass
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
 
-    def stop(self) -> None:
-        pass
-
-    def read(self, last_seq: int = -1, timeout: float = 1.0):
+    def read(self, last_seq=-1, timeout=1.0):
+        time.sleep(max(0.0, 1 / self.fps - (time.monotonic() - self.last)))
         now = time.monotonic()
-        wait = 1.0 / self.fps - (now - self._last)
-        if wait > 0:
-            time.sleep(wait)
-        now = time.monotonic()
-        self.world.step(now - self._last)
-        self._last = now
-        self._seq += 1
-        return self.world.render(), self._seq
-
-
-class SimDetector:
-    def __init__(self, world: SimWorld) -> None:
-        self.world = world
-
-    def detect(self, frame) -> list[Detection]:
-        return self.world.detect()
+        with self.lock:
+            self.world.step(min(0.2, now - self.last))
+        self.last = now
+        self.seq += 1
+        return self.world.frame(), self.seq
 
 
 class SimPTZ(PTZBase):
-    """PTZ simulada com a MESMA lógica de envio da real (taxa, watchdog, métricas)."""
+    """Mesma lógica de envio da câmera real."""
 
-    def __init__(self, world: SimWorld) -> None:
+    def __init__(self, world) -> None:
         super().__init__()
         self.world = world
-        self.limits = (-1.0, 1.0, -1.0, 1.0)
+        self.saved = {}
 
-    def _do_move(self, p: float, t: float, z: float) -> None:
-        self.world.set_velocity(p, t, z)
+    def _do_move(self, p, t, z) -> None:
+        self.world.cam.command((p, t, z))
 
     def _do_stop(self) -> None:
-        self.world.set_velocity(0, 0, 0)
+        self.world.cam.command((0.0, 0.0, 0.0))
 
-    def _do_status(self) -> None:
-        self.zoom_pos = self.world.zoom
-        self.pos = (self.world.pan / 170.0, (self.world.tilt - 15) / 45.0)
+    def _do_goto(self, token) -> None:
+        if token not in self.saved:
+            raise RuntimeError("essa posição não existe no simulador")
+        self.world.cam.command(("goto", self.saved[token]))
+
+    def _do_save(self, name, token=None) -> str:
+        token = token or str(len(self.saved) + 1)
+        c = self.world.cam
+        self.saved[token] = (c.x, c.y, c.mag)
+        return token
+
+    def _do_list(self) -> list:
+        return [(k, f"Posição {k}") for k in self.saved]

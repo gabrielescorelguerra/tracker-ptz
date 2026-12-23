@@ -1,87 +1,77 @@
-# ptz-tracker
+# PTZ Tracker
 
-Segue uma pessoa com câmera PTZ via **ONVIF**, com enquadramento e movimento ajustáveis (proximidade, suavidade, velocidade, tempo de reação...), imitando um operador de câmera. Aceita **H.265** (e H.264).
+A câmera PTZ segue o ministro sozinha, com movimento de operador humano. Painel dentro do OBS com imagem, botão **SEGUIR**, joystick, zoom e posições salvas.
 
-## Instalar
+![Painel](docs/painel.png)
 
-```bash
-pip install -r requirements.txt
-```
+## Instalar (Windows, uma vez)
 
-## Usar
+1. Instale o [Python](https://www.python.org/downloads/) marcando **Add python.exe to PATH**.
+2. Dê dois cliques em **INSTALAR.bat** e espere aparecer PRONTO. Com placa NVIDIA o download é grande.
 
-```bash
-python -m ptztrack --host 192.168.1.64 --port 2000 --user admin --password SENHA
-# abra http://localhost:8080  (vídeo + sliders ao vivo; clique numa pessoa pra seguir só ela)
-```
+## Colocar no OBS
 
-Dica: use `--list-profiles` para ver perfis e codecs. Para tracking, o substream (640–1280px) é mais leve que o principal.
+1. **Ferramentas > Scripts > +** e escolha `obs/ptz_tracker.lua`. A partir daí o programa abre e fecha junto com o OBS.
+2. **Docas > Docas de navegador personalizadas**: nome `PTZ`, endereço `http://localhost:8080`.
+3. No painel, abra **Câmera**, clique em **Procurar câmeras na rede** (ou digite o IP), confira a porta (2000), usuário e senha, e **Conectar**.
 
-```bash
-python -m ptztrack --host 192.168.1.64 --password SENHA --list-profiles
-python -m ptztrack --host 192.168.1.64 --password SENHA --profile 1 --device cuda:0
-```
+Sem OBS: dois cliques em **INICIAR.bat** abrem o mesmo painel no navegador.
 
-### H.265
-- Padrão: OpenCV + FFmpeg embutido (as wheels oficiais do `opencv-python` decodificam HEVC).
-- Streams pesados (4K/5MP): `--backend ffmpeg --hwaccel auto` (precisa do `ffmpeg` instalado; `cuda`, `vaapi`, `qsv`, `videotoolbox`...).
-- Se a URL ONVIF não servir: `--rtsp rtsp://user:senha@ip:554/...`.
+Opcional, no OBS:
+- **Teclas de atalho** (Configurações > Teclas de atalho, procure "PTZ"): seguir/parar e posições 1 a 4.
+- **Seguir só quando uma cena estiver no ar** (na janela de Scripts, clicando no script).
 
-### Presets (botões na UI ou `--preset nome`)
-| Preset | Comportamento |
+## Usar no culto
+
+| Quero | Faça |
 |---|---|
-| `cinema` | lento, macio, sem pressa — bom pra transmissão |
-| `humano` | reação variável, micro-correções e ritmo de mão irregular (gera mais comandos) |
-| `palestra` | quase parado; só mexe quando a pessoa realmente anda |
-| `esporte` | reage rápido e prevê a trajetória com força |
-| `preciso` | sem humanização, centraliza o mais exato possível |
+| Seguir o ministro | **SEGUIR**. Escolhe quem está maior e mais ao centro |
+| Seguir outra pessoa | Clique nela na imagem |
+| Assumir a câmera | Arraste o joystick. Ela fica no manual até você clicar em SEGUIR |
+| Zoom na mão | Arraste a alavanca ao lado do joystick; soltou, para |
+| Voltar a um lugar | **Posições salvas**: aponte, salve com um nome, depois é um clique |
+| Mais perto / mais longe | Aberto, Corpo, Meio corpo, Peito |
+| Movimento mais calmo | Suave |
 
-Mexer em qualquer slider depois do preset vira "Personalizado".
+No teclado, com o painel em foco: setas movem, `+` e `-` dão zoom.
 
-### Saúde da PTZ
-A UI mostra uma tabela (últimos 60 s) com verde/amarelo/vermelho e o que fazer:
-comandos ONVIF/min, inversões de sentido, % do tempo em movimento, batidas no fim do curso,
-erros ONVIF, fps de processamento e % do tempo com alvo. Os limites são heurísticos
-(`ptztrack/health.py`) — ajuste se conhecer sua câmera.
+Se a pessoa some, a câmera espera parada 5 s, abre o plano devagar e depois procura em volta. Só volta a seguir quem tiver roupa parecida com a dela.
 
-### Parâmetros (sliders na UI, ou flags `--smoothness 0.8` etc.)
-| Parâmetro | Efeito |
+**Pelo celular:** painel > Celular e programa > Permitir controle. Feche e abra o programa, e use o endereço mostrado. O endereço contém a chave de acesso: não divulgue.
+
+## Primeiro uso com a câmera
+
+Teste antes do culto, com alguém andando no altar:
+
+1. Mexa no joystick por uns 10 segundos para os quatro lados. O programa mede o atraso e a força da câmera nesse momento.
+2. Clique em **SEGUIR** e peça para a pessoa andar.
+3. Abra **Situação da câmera**: tudo verde é bom sinal.
+
+| Problema | Solução |
 |---|---|
-| `closeness` | quão perto: altura da pessoa / altura do quadro (0.15 longe … 0.95 bem perto) |
-| `smoothness` | 0 direto/nervoso … 1 cinematográfico (filtro + limite de aceleração) |
-| `speed` / `zoom_speed` | velocidade máxima do pan/tilt e do zoom |
-| `deadzone` | quanto a pessoa pode se mexer sem a câmera reagir |
-| `reaction_ms` | atraso médio de reação |
-| `humanize` | varia o atraso a cada movimento (às vezes rápido, às vezes "distraído") e a demora pra perceber que a pessoa parou |
-| `tremor` | micro-correções ocasionais e ritmo de mão irregular (aumenta comandos/min) |
-| `lead_s` | antecipa pra onde a pessoa está indo |
-| `predict_s` | se a pessoa sai do quadro correndo, continua na trajetória prevista por até X s |
-| `head_focus`, `head_y` | ao aproximar, mira na cabeça em vez do peito |
-| `frame_x`, `frame_y` | onde enquadrar a pessoa |
+| Usuário ou senha recusados | Use o usuário ONVIF da câmera. O programa não insiste, para não bloquear o acesso |
+| Lado trocado | Ele percebe e corrige; ou use os botões Inverter |
+| Poucos quadros por segundo | Em Câmera, escolha o vídeo menor (640x480). Rode INSTALAR.bat de novo se tiver NVIDIA |
+| Segue a pessoa errada | Clique na certa. Evite começar com várias pessoas juntas |
+| Pessoas com roupa igual se cruzando | É o caso mais difícil; use Aberto nesses momentos |
+| Erro | O registro fica em `%LOCALAPPDATA%\ptz-tracker\registro.log` |
 
-Se pan/tilt andarem ao contrário: `--invert-pan` / `--invert-tilt`.
+A configuração, com a senha da câmera, fica em `%LOCALAPPDATA%\ptz-tracker\config.json`, sem criptografia.
 
-### Sem câmera (simulador)
-```bash
-python -m ptztrack --sim                     # 2 bonecos (o vermelho é o alvo)
-python -m ptztrack --sim --sim-people 3 --sim-speed 3
+## Treinar sem câmera
+
+No painel, **Câmera > Testar sem câmera**. Ou com um culto gravado, em que a PTZ é simulada dentro do vídeo:
+
 ```
-Mundo simulado com PTZ virtual (latência, limites) e pessoas que andam, param e se cruzam —
-inclusive com o "rastreador" trocando IDs nos cruzamentos, como acontece de verdade.
-Bom pra sentir os presets/sliders. `pytest` roda os testes.
+INICIAR.bat --video "C:\Videos\culto.mp4"
+```
 
-### Como ele evita perder/trocar de pessoa
-- **Rastreador BoT-SORT com compensação de movimento da câmera** e memória de ~3 s.
-- **Assinatura da roupa** (cor do tronco): se o rastreador trocar os IDs num cruzamento,
-  ele percebe e volta pra pessoa certa; ao reencontrar, só aceita alguém parecido.
-- **Escolhido com clique = nunca troca sozinho.** No automático, só troca após ~6 s sem o alvo.
-- **Zoom estável**: só aproxima com a pessoa centralizada, inteira e seguida há >1,5 s;
-  corpo cortado embaixo não conta como "pessoa pequena"; afastar é sempre permitido.
-- **Anti-caça**: se passou do ponto (latência), reduz o ganho daquele eixo sozinho e recupera devagar.
-- **Urgência**: o atraso "humano" encurta quando a pessoa está saindo do quadro.
+## Como funciona
 
-## Segurança
-Cada comando ONVIF leva timeout de 2 s e é renovado enquanto há movimento: se o programa travar, a câmera para sozinha. Ao sair, envia `Stop`.
+- **Detecção**: YOLO pose encontra cabeça e tronco. Púlpito e braços abertos não alteram o zoom.
+- **Movimento da câmera medido pelo fundo da imagem**: separa "ele andou" de "a câmera andou".
+- **Câmera aprendida sozinha**: atraso, velocidade, velocidade mínima e sentido. O movimento já pedido que ainda não apareceu no vídeo é descontado, e por isso ela não passa do ponto.
+- **Segurança**: sem vídeo, sem comando novo ou com o programa travado, a câmera para.
 
-## Estado
-Controlador, simulador, UI e testes foram validados em simulação. A parte ONVIF/RTSP **não foi testada com câmera real** — o primeiro teste em hardware pode precisar de ajuste (porta, perfil, sinal de pan/tilt, câmeras que ignoram `Timeout`).
+Opções de linha de comando: `python -m ptztrack --help`. Testes: `python -m pytest`.
+H.264 e H.265 são aceitos.
