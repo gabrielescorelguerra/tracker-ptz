@@ -82,7 +82,6 @@ def main(argv=None) -> None:
             webbrowser.open(url)
         return
 
-    from .engine import Engine
     from .web import make_server
     cfg = Config()
     temp = a.sim or a.video
@@ -95,12 +94,13 @@ def main(argv=None) -> None:
                              profile=a.profile, rtsp=a.rtsp)
         cfg.save()
 
-    engine = Engine(cfg, a.model, a.device, a.backend, a.hwaccel)
     try:
-        server = make_server(engine, a.web_port)
+        server = make_server(cfg, a.web_port)
     except OSError as e:
         log.error("A porta %d está ocupada por outro programa (%s). Use --web-port 8090", a.web_port, e)
         sys.exit(1)
+    from .engine import Engine              # demora alguns segundos; a porta já está atendendo
+    engine = server.engine = Engine(cfg, a.model, a.device, a.backend, a.hwaccel)
     for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
         if hasattr(signal, s):
             signal.signal(getattr(signal, s), lambda *_: engine.quit.set())

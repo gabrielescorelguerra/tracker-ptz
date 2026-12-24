@@ -2,7 +2,7 @@
 Ferramentas > Scripts > + > este arquivo.
 Abre o programa junto com o OBS, fecha junto, e cria teclas de atalho.
 O painel (joystick, imagem, SEGUIR) entra como doca: Docas > Docas de navegador personalizadas,
-endereço http://localhost:8080 ]]
+com o endereço que aparece nas opções deste script. ]]
 local obs = obslua
 local PORT = 8080
 local windows = package.config:sub(1, 1) == "\\"
@@ -71,6 +71,15 @@ local function start()
   end
 end
 
+-- Endereço da doca: um arquivo local que espera o programa abrir. (Apontar direto para o
+-- programa deixaria a doca numa página de erro quando o OBS abre antes dele.)
+local function dock_url()
+  local p = (script_path():gsub("\\", "/") .. "painel.html"):gsub("[^%w/:%._~%-]", function(c)
+    return string.format("%%%02X", c:byte())
+  end)
+  return (p:sub(1, 1) == "/" and "file://" or "file:///") .. p
+end
+
 local function open_panel()
   local url = "http://localhost:" .. PORT
   if windows and ffi then run_windows(url, nil, nil, true) else os.execute("xdg-open " .. url .. " &") end
@@ -100,24 +109,25 @@ for i = 1, 4 do
 end
 
 function script_description()
-  return "<h3>PTZ Tracker</h3>A câmera segue o ministro sozinha.<br><br>"
-      .. "<b>Painel dentro do OBS:</b> menu Docas &gt; Docas de navegador personalizadas; "
-      .. "nome <i>PTZ</i>, endereço <i>http://localhost:" .. PORT .. "</i><br>"
-      .. "<b>Teclas de atalho:</b> Configurações &gt; Teclas de atalho, procure por PTZ."
+  return "<b>PTZ Tracker</b>: a câmera segue o ministro sozinha.<br><br>"
+      .. "<b>Para ter o painel dentro do OBS</b> (só uma vez): copie o <i>Endereço da doca</i> abaixo, "
+      .. "abra o menu <i>Docas › Docas de navegador personalizadas</i>, escreva o nome PTZ, "
+      .. "cole o endereço e aplique.<br><br>"
+      .. "<b>Teclas de atalho</b>: <i>Configurações › Teclas de atalho</i>, procure por PTZ."
 end
 
 function script_properties()
   local p = obs.obs_properties_create()
-  obs.obs_properties_add_button(p, "b1", "Seguir", function() send("seguir") return false end)
-  obs.obs_properties_add_button(p, "b2", "Parar", function() send("parar") return false end)
+  obs.obs_properties_add_text(p, "dock", "Endereço da doca", obs.OBS_TEXT_DEFAULT)
+  obs.obs_properties_add_bool(p, "autostart", "Ligar e desligar junto com o OBS")
+  local l = obs.obs_properties_add_list(p, "scene", "Seguir só nesta cena",
+    obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
+  obs.obs_property_list_add_string(l, "Não usar (eu clico em SEGUIR)", "")
+  for _, n in ipairs(obs.obs_frontend_get_scene_names() or {}) do obs.obs_property_list_add_string(l, n, n) end
+  obs.obs_property_set_long_description(l, "Começa a seguir quando a cena entra no ar e para quando ela sai")
+  obs.obs_properties_add_button(p, "b1", "Seguir / parar agora", function() send("alternar") return false end)
   obs.obs_properties_add_button(p, "b3", "Abrir painel no navegador", function() open_panel() return false end)
   obs.obs_properties_add_button(p, "b4", "Ligar o programa", function() start() return false end)
-  obs.obs_properties_add_bool(p, "autostart", "Ligar e desligar junto com o OBS")
-  local l = obs.obs_properties_add_list(p, "scene", "Seguir só quando esta cena estiver no ar",
-    obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
-  obs.obs_property_list_add_string(l, "(não usar)", "")
-  local names = obs.obs_frontend_get_scene_names()
-  for _, n in ipairs(names or {}) do obs.obs_property_list_add_string(l, n, n) end
   return p
 end
 
@@ -133,6 +143,7 @@ function script_update(s)
 end
 
 function script_load(s)
+  obs.obs_data_set_string(s, "dock", dock_url())    -- sempre o certo, mesmo se a pasta mudar
   for _, k in ipairs(KEYS) do
     local id = obs.obs_hotkey_register_frontend(k[1], k[2], function(down) if down then k[3]() end end)
     local a = obs.obs_data_get_array(s, k[1])

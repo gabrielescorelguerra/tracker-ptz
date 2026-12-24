@@ -24,7 +24,8 @@ def app(tmp_path):
     cfg = Config(tmp_path / "c.json")
     cfg["camera"]["kind"] = "sim"
     e = Engine(cfg)
-    srv = make_server(e, 0)
+    srv = make_server(cfg, 0)
+    srv.engine = e
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     e.start()
     assert wait(lambda: e.phase == "ok" and e.tracker.visible())
@@ -79,6 +80,24 @@ def test_positions(app):
     app.do({"a": "goto", "i": 0})
     assert app.mode == "manual"
     assert wait(lambda: abs(cam.x - x) < 0.002, 5)
+
+
+def test_follow_takes_the_highlighted_person(app):
+    assert wait(lambda: app._next() is not None)
+    marked = app._next().id
+    app.do({"a": "seguir"})
+    assert app.tracker.target.id == marked
+
+
+def test_rename_and_reset(app):
+    app.do({"a": "save_pos", "name": "A"})
+    n = len(app.ptz.saved)
+    app.do({"a": "rename_pos", "i": 0, "name": " Púlpito "})
+    assert app.state()["positions"] == ["Púlpito"] and len(app.ptz.saved) == n
+    app.do({"a": "params", "v": {"speed": 1.1, "offset_x": 0.2}})
+    app.do({"a": "padrao"})
+    s = app.state()
+    assert s["params"]["offset_x"] == 0 and s["params"]["speed"] == 0.45 and s["style"] == "natural"
 
 
 def test_web_security(app):

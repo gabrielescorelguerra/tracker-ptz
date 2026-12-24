@@ -12,8 +12,8 @@ A câmera PTZ segue o ministro sozinha, com movimento de operador humano. Painel
 ## Colocar no OBS
 
 1. **Ferramentas > Scripts > +** e escolha `obs/ptz_tracker.lua`. A partir daí o programa abre e fecha junto com o OBS.
-2. **Docas > Docas de navegador personalizadas**: nome `PTZ`, endereço `http://localhost:8080`.
-3. No painel, abra **Câmera**, clique em **Procurar câmeras na rede** (ou digite o IP), confira a porta (2000), usuário e senha, e **Conectar**.
+2. Clique no script e copie o **Endereço da doca**. Em **Docas > Docas de navegador personalizadas**, escreva o nome `PTZ`, cole o endereço e aplique.
+3. No painel, clique em **Conectar câmera**. Clique em **Procurar câmeras na rede** (ou digite o IP), confira a porta (2000), usuário e senha, e **Conectar**.
 
 Sem OBS: dois cliques em **INICIAR.bat** abrem o mesmo painel no navegador.
 
@@ -25,19 +25,23 @@ Opcional, no OBS:
 
 | Quero | Faça |
 |---|---|
-| Seguir o ministro | **SEGUIR**. Escolhe quem está maior e mais ao centro |
+| Seguir o ministro | **SEGUIR**. Vai na pessoa marcada em amarelo na imagem |
 | Seguir outra pessoa | Clique nela na imagem |
 | Assumir a câmera | Arraste o joystick. Ela fica no manual até você clicar em SEGUIR |
 | Zoom na mão | Arraste a alavanca ao lado do joystick; soltou, para |
-| Voltar a um lugar | **Posições salvas**: aponte, salve com um nome, depois é um clique |
-| Mais perto / mais longe | Aberto, Corpo, Meio corpo, Peito |
-| Movimento mais calmo | Suave |
+| Voltar a um lugar | Aponte a câmera, **+ Salvar**, dê um nome. Depois é um clique |
+| Mais perto / mais longe | Aberto, Corpo, Meio, Peito |
+| Joystick mais fino ou mais rápido | Rápido, Médio, Lento, ao lado do zoom |
+| Movimento automático mais calmo | Configurar > Movimento > Suave |
+| Renomear, regravar ou tirar posição | Configurar > Posições salvas |
 
-No teclado, com o painel em foco: setas movem, `+` e `-` dão zoom.
+No teclado, com o painel em foco: as setas movem, `+` e `-` dão zoom.
+
+O botão de ajustes, no canto da imagem, abre o Configurar. Um ponto amarelo ou vermelho nele indica aviso em Situação.
 
 Se a pessoa some, a câmera espera parada 5 s, abre o plano devagar e depois procura em volta. Só volta a seguir quem tiver roupa parecida com a dela.
 
-**Pelo celular:** painel > Celular e programa > Permitir controle. Feche e abra o programa, e use o endereço mostrado. O endereço contém a chave de acesso: não divulgue.
+**Pelo celular:** Configurar > Celular e programa > Permitir controle. Feche e abra o programa, e use o endereço mostrado. O endereço contém a chave de acesso: não divulgue.
 
 ## Primeiro uso com a câmera
 
@@ -45,13 +49,13 @@ Teste antes do culto, com alguém andando no altar:
 
 1. Mexa no joystick por uns 10 segundos para os quatro lados. O programa mede o atraso e a força da câmera nesse momento.
 2. Clique em **SEGUIR** e peça para a pessoa andar.
-3. Abra **Situação da câmera**: tudo verde é bom sinal.
+3. Abra **Configurar > Situação**: tudo verde é bom sinal.
 
 | Problema | Solução |
 |---|---|
 | Usuário ou senha recusados | Use o usuário ONVIF da câmera. O programa não insiste, para não bloquear o acesso |
 | Lado trocado | Ele percebe e corrige; ou use os botões Inverter |
-| Poucos quadros por segundo | Em Câmera, escolha o vídeo menor (640x480). Rode INSTALAR.bat de novo se tiver NVIDIA |
+| Poucos quadros por segundo | Em Configurar > Câmera, escolha o vídeo menor (640x480). Rode INSTALAR.bat de novo se tiver NVIDIA |
 | Segue a pessoa errada | Clique na certa. Evite começar com várias pessoas juntas |
 | Pessoas com roupa igual se cruzando | É o caso mais difícil; use Aberto nesses momentos |
 | Erro | O registro fica em `%LOCALAPPDATA%\ptz-tracker\registro.log` |
@@ -60,7 +64,7 @@ A configuração, com a senha da câmera, fica em `%LOCALAPPDATA%\ptz-tracker\co
 
 ## Treinar sem câmera
 
-No painel, **Câmera > Testar sem câmera**. Ou com um culto gravado, em que a PTZ é simulada dentro do vídeo:
+No painel, **Testar sem câmera**. Ou com um culto gravado, em que a PTZ é simulada dentro do vídeo:
 
 ```
 INICIAR.bat --video "C:\Videos\culto.mp4"

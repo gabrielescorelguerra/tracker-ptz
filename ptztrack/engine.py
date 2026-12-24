@@ -92,11 +92,21 @@ class Engine:
             if self.yolo is None and self.detector is None:
                 raise RuntimeError(self.detector_error or "Ainda carregando a detecção de pessoas, tente já já")
             tr = self.tracker
-            if self.mode != "auto" and (tr.target is None or tr.lost_for() > 1.0):
-                tr.clear()
-                self.want_target = not tr.select_main()
+            if self.mode != "auto":
+                t = self._next()                # o mesmo que está marcado na imagem
+                if t is None:
+                    tr.clear()
+                    self.want_target = True
+                elif t is not tr.target:
+                    tr.clear()
+                    tr._set(t)
             self.pilot.reset()
             self.mode = "auto"
+
+    def _next(self):
+        """Quem o SEGUIR vai pegar agora: o escolhido, se ainda está em cena; senão o principal."""
+        tr = self.tracker
+        return tr.target if tr.target is not None and tr.lost_for() <= 1.0 else tr.main()
 
     def do_parar(self, a=None) -> None:
         """Manual e parado."""
@@ -143,8 +153,6 @@ class Engine:
                 raise RuntimeError("Não há ninguém nesse ponto")
             self.want_target = False
             self.pilot.reset()
-        if self.mode == "manual":
-            self.say("Pessoa escolhida. Clique em SEGUIR para começar")
 
     def do_framing(self, a) -> None:
         self.params.framing = FRAMINGS[a["v"]]
@@ -174,6 +182,16 @@ class Engine:
             self.cfg["framing"] = ""
         if any(k in vals for k in STYLES["natural"]):
             self.cfg["style"] = ""
+        self.cfg.save()
+
+    def do_padrao(self, a) -> None:
+        """Volta os ajustes finos ao padrão, mantendo enquadramento e estilo escolhidos."""
+        self.cfg["params"] = {}
+        self.cfg["framing"] = self.cfg["framing"] or "corpo"
+        self.cfg["style"] = self.cfg["style"] or "natural"
+        set_params(self.params, vars(Params()))
+        set_params(self.params, STYLES[self.cfg["style"]])
+        self.params.framing = FRAMINGS[self.cfg["framing"]]
         self.cfg.save()
 
     # ---- posições salvas (presets da própria câmera)
@@ -223,6 +241,12 @@ class Engine:
         # tira só do painel; a posição continua gravada na câmera
         self.positions.pop(int(a["i"]))
         self.cfg.save()
+
+    def do_rename_pos(self, a) -> None:
+        name = " ".join(str(a.get("name", "")).split())[:24]
+        if name:
+            self.positions[int(a["i"])]["name"] = name
+            self.cfg.save()
 
     def do_import_pos(self, a) -> None:
         have = {p["token"] for p in self.positions}
@@ -314,7 +338,7 @@ class Engine:
             mode=self.mode, phase=self.phase, state=self.out_state,
             error=self.error or (self.ptz.error if self.ptz else "") or self.detector_error,
             notice=msg if now - t < 6 else "",
-            waiting=self.want_target, target=T is not None, people=len(self.tracker.visible()),
+            waiting=self.want_target, target=T is not None, next=self._next() is not None, people=len(self.tracker.visible()),
             detector=det.device_name if det else "", cpu=bool(det) and det.device == "cpu",
             fps=round(self.fps, 1), params=vars(self.params), joy_speed=self.cfg["joy_speed"],
             framing=self.cfg["framing"], style=self.cfg["style"],
@@ -509,7 +533,7 @@ class Engine:
         W = 640
         img = cv2.resize(frame, (W, int(h * W / w)), interpolation=cv2.INTER_AREA)
         H = img.shape[0]
-        T = self.tracker.target
+        T = self.tracker.target if self.mode == "auto" else self._next()
         for t in self.tracker.visible():
             me = t is T
             color = ((80, 220, 60) if self.mode == "auto" else (0, 190, 255)) if me else (190, 190, 190)

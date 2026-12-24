@@ -95,3 +95,16 @@ def test_never_adopts_the_other_person():
 
     r = follow(people=3, before=leave, secs=40)
     assert r["tracker"].lost_for() > 20
+
+
+def test_picks_minister_behind_pulpit():
+    """O púlpito esconde as pernas: a caixa dele fica menor, mas ele continua sendo o principal."""
+    from ptztrack.vision import Person, Shift
+    tr = SceneTracker()
+    for i in range(8):
+        him = Person(0.45, 0.3, 0.55, 0.55, 0.9)
+        him.ax, him.eye_y, him.body_h = 0.5, 0.33, 0.5
+        other = Person(0.7, 0.32, 0.8, 0.8, 0.9)
+        other.ax, other.eye_y, other.body_h = 0.75, 0.35, 0.48
+        tr.update([him, other], Shift(), i / 12)
+    assert abs(tr.main().x - 0.5) < 0.05

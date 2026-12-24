@@ -276,13 +276,16 @@ class SceneTracker:
         self._set(min(hit, key=lambda t: abs(t.p.ax - x) + 0.3 * abs(t.p.eye_y - y)))
         return True
 
-    def select_main(self) -> bool:
+    def main(self) -> Optional[Track]:
         """Quem parece ser o ministro: grande, em pé e perto do centro."""
         c = [t for t in self.visible() if t.hits >= 6 and t.p.conf > 0.5 and t.size]
-        if not c:
-            return False
-        self._set(max(c, key=lambda t: t.p.h * (1.15 - min(1.0, 1.6 * abs(t.p.ax - 0.5))) * t.p.conf))
-        return True
+        return max(c, key=lambda t: t.size * (1.15 - min(1.0, 1.6 * abs(t.p.ax - 0.5))) * t.p.conf, default=None)
+
+    def select_main(self) -> bool:
+        t = self.main()
+        if t is not None:
+            self._set(t)
+        return t is not None
 
     def _set(self, t: Track) -> None:
         self.target = t

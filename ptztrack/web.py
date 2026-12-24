@@ -25,8 +25,13 @@ def lan_ip() -> str:
         s.close()
 
 
-def make_server(engine, port: int = 8080) -> ThreadingHTTPServer:
-    lan = bool(engine.cfg["lan"])
+# 1x1 transparente: a página obs/painel.html usa para saber se o programa já subiu
+PIXEL = bytes.fromhex("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
+
+
+def make_server(cfg, port: int = 8080) -> ThreadingHTTPServer:
+    """Já ocupa a porta; quem conectar espera na fila até `srv.engine` existir e serve_forever()."""
+    lan = bool(cfg["lan"])
     page = (Path(__file__).parent / "ui.html").read_bytes()
 
     class H(BaseHTTPRequestHandler):
@@ -60,7 +65,7 @@ def make_server(engine, port: int = 8080) -> ThreadingHTTPServer:
                 return True
             if not lan:
                 return False
-            key = engine.cfg["key"]
+            key = cfg["key"]
             q = parse_qs(urlparse(self.path).query).get("k", [""])[0]
             c = SimpleCookie(self.headers.get("Cookie") or "").get("ptzk")
             return any(hmac.compare_digest(v.encode(), key.encode()) for v in (q, c.value if c else ""))
@@ -73,14 +78,16 @@ def make_server(engine, port: int = 8080) -> ThreadingHTTPServer:
             if path == "/":
                 extra = [("X-Frame-Options", "SAMEORIGIN")]
                 if "k=" in (urlparse(self.path).query or ""):
-                    extra.append(("Set-Cookie", f"ptzk={engine.cfg['key']}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"))
+                    extra.append(("Set-Cookie", f"ptzk={cfg['key']}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"))
                 return self._send(page, "text/html; charset=utf-8", extra=extra)
             if path == "/api/state":
-                s = engine.state()
+                s = srv.engine.state()
                 local = self.client_address[0] in ("127.0.0.1", "::1")
-                s["lan_url"] = f"http://{lan_ip()}:{port}/?k={engine.cfg['key']}" if lan and local else ""
+                s["lan_url"] = f"http://{lan_ip()}:{port}/?k={cfg['key']}" if lan and local else ""
                 s["lan_on"] = lan
                 return self._json(s)
+            if path == "/ok.gif":
+                return self._send(PIXEL, "image/gif")
             if path == "/video":
                 return self._video()
             self._send(b"", "text/plain", 404)
@@ -93,23 +100,23 @@ def make_server(engine, port: int = 8080) -> ThreadingHTTPServer:
             self.end_headers()
             self.close_connection = True
             self.connection.settimeout(5)
-            with engine.jpg_cond:
-                engine.viewers += 1
-            n = engine.jpg_n
+            with srv.engine.jpg_cond:
+                srv.engine.viewers += 1
+            n = srv.engine.jpg_n
             try:
-                while not engine.quit.is_set():
-                    with engine.jpg_cond:
-                        engine.jpg_cond.wait_for(lambda: engine.jpg_n != n, 2)
-                        if engine.jpg_n == n:
+                while not srv.engine.quit.is_set():
+                    with srv.engine.jpg_cond:
+                        srv.engine.jpg_cond.wait_for(lambda: srv.engine.jpg_n != n, 2)
+                        if srv.engine.jpg_n == n:
                             continue
-                        n, jpg = engine.jpg_n, engine.jpg
+                        n, jpg = srv.engine.jpg_n, srv.engine.jpg
                     self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                      + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
             except OSError:
                 pass
             finally:
-                with engine.jpg_cond:
-                    engine.viewers -= 1
+                with srv.engine.jpg_cond:
+                    srv.engine.viewers -= 1
 
         def do_POST(self) -> None:
             n = int(self.headers.get("Content-Length") or 0)
@@ -124,7 +131,7 @@ def make_server(engine, port: int = 8080) -> ThreadingHTTPServer:
                 return self._json({"error": "não existe"}, 404)
             try:
                 a = json.loads(body)
-                self._json({"ok": True, **engine.do(a)})
+                self._json({"ok": True, **srv.engine.do(a)})
             except (KeyError, ValueError, TypeError, IndexError) as e:
                 self._json({"error": f"pedido inválido: {e}"}, 400)
             except OSError:
@@ -140,4 +147,6 @@ def make_server(engine, port: int = 8080) -> ThreadingHTTPServer:
         def handle_error(self, request, client_address) -> None:
             log.debug("conexão encerrada", exc_info=True)
 
-    return Server(("0.0.0.0" if lan else "127.0.0.1", port), H)
+    srv = Server(("0.0.0.0" if lan else "127.0.0.1", port), H)
+    srv.engine = None
+    return srv
