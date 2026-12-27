@@ -15,7 +15,7 @@ from collections import deque
 import cv2
 
 from .config import Config, data_dir
-from .controller import FRAMINGS, STYLES, Autopilot, CameraModel, Params, clamp, set_params
+from .controller import FRAMINGS, LIMITS, STYLES, Autopilot, CameraModel, Params, clamp, eye_line, set_params
 from .onvif_ptz import OnvifPTZ, discover, friendly_error
 from .vision import EgoMotion, PoseDetector, SceneTracker
 
@@ -32,7 +32,7 @@ class Engine:
         self.backend, self.hwaccel = backend, hwaccel
         self.params = Params()
         set_params(self.params, STYLES.get(cfg["style"], {}))
-        self.params.framing = FRAMINGS.get(cfg["framing"], 0.8)
+        self._base_framing()
         set_params(self.params, cfg["params"])
 
         self.lock = threading.RLock()       # troca de modo/câmera
@@ -51,10 +51,13 @@ class Engine:
 
         self.jpg, self.jpg_n = None, 0
         self.jpg_cond = threading.Condition()
-        self.viewers = 0
-        self.jpg_t = 0.0
+        self.view_t = -1e9                  # última vez que alguém pediu a imagem
+        self.jpg_t = self.jpg_live = 0.0
 
-        self.joy_t = 0.0
+        self.joy_t = -1e9
+        self.joy_goal, self.joy_now = (0.0, 0.0, 0.0), [0.0, 0.0, 0.0]
+        self.joy_on, self.joy_scale = False, (1.0, 1.0)
+        self.diag: deque = deque(maxlen=int(600 * MAX_FPS))
         self.joy_seq: dict = {}
         self.fps = 0.0
         self.out_state = "procurando"
@@ -62,6 +65,11 @@ class Engine:
         self.moves: deque = deque(maxlen=4000)
         if cfg["camera"]["kind"]:
             self._connect.set()
+
+    def _base_framing(self) -> None:
+        v = self.cfg["framing"]
+        size, x, y = self.cfg["my_framing"] if v == "meu" and self.cfg["my_framing"] else (FRAMINGS.get(v, 0.8), 0, 0)
+        set_params(self.params, dict(framing=size, offset_x=x, offset_y=y))
 
     def _reset(self) -> None:
         self.cam_model = CameraModel()
@@ -73,6 +81,7 @@ class Engine:
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, daemon=True, name="motor")
         self.thread.start()
+        threading.Thread(target=self._joy_loop, daemon=True, name="joystick").start()
 
     def say(self, msg: str) -> None:
         log.info(msg)
@@ -101,6 +110,7 @@ class Engine:
                     tr.clear()
                     tr._set(t)
             self.pilot.reset()
+            self.joy_on = False
             self.mode = "auto"
 
     def _next(self):
@@ -111,7 +121,7 @@ class Engine:
     def do_parar(self, a=None) -> None:
         """Manual e parado."""
         with self.lock:
-            self.mode, self.want_target = "manual", False
+            self.mode, self.want_target, self.joy_on = "manual", False, False
             if self.ptz:
                 self.ptz.stop()
 
@@ -135,12 +145,67 @@ class Engine:
                 if still:
                     return
                 self.mode, self.want_target = "manual", False
+            if not self.joy_on:
+                if still:
+                    return
+                self.joy_scale = self._joy_calib()      # fixa durante todo o gesto
+                self.joy_now, self.joy_on = [0.0, 0.0, 0.0], True
             self.joy_t = time.monotonic()
-            m, top = self.cam_model, self.cfg["joy_speed"]
-            # curva: no começo do curso dá para fazer ajuste fino; no fim, velocidade cheia.
-            # A velocidade é medida em quadros/s, então com zoom fechado anda mais devagar.
-            c = lambda v, k: math.copysign(abs(v) ** 1.7, v) * k
-            self.ptz.set_velocity(m.command(0, c(x, top)), m.command(1, c(y, top * 1.2)), m.command(2, c(z, 0.45)))
+            self.joy_goal = self._joy_curve(x, y, z)
+
+    def _joy_calib(self) -> tuple:
+        """(limite do motor, proporção vertical). Com zoom fechado o mesmo comando atravessa a tela
+        num instante: limita. E iguala os dois eixos, para a diagonal sair na direção da mão."""
+        m, top = self.cam_model, self.cfg["joy_max"]
+        ratio = 1.0
+        if m.learned[0]:
+            top = min(top, max(0.05, 2.2 * self.cfg["joy_max"] / m.gain[0]))
+            if m.learned[1]:
+                ratio = clamp(m.gain[0] * 16 / (m.gain[1] * 9), 0.6, 1.6)
+        return top, ratio
+
+    def _joy_curve(self, x: float, y: float, z: float) -> tuple:
+        top, ratio = self.joy_scale
+        d = min(1.0, math.hypot(x, y))
+        p = t = 0.0
+        if d > 0.08:
+            # a curva age na distância, não em cada eixo: a direção da mão é respeitada
+            v = max(0.04, top * ((d - 0.08) / 0.92) ** 1.6)
+            ang = math.atan2(y, x)
+            near = round(ang / (math.pi / 2)) * math.pi / 2
+            if abs(ang - near) < math.radians(9):
+                ang = near                      # quase reto vira reto
+            p, t = v * math.cos(ang), v * math.sin(ang) * ratio
+            k = max(1.0, abs(t) / max(top, 0.04))
+            p, t = p / k, t / k
+        w = 0.0
+        if abs(z) > 0.05:
+            w = math.copysign(max(0.05, min(1.0, 1.5 * self.cfg["joy_max"]) * abs(z) ** 1.6), z)
+        return p, t, w
+
+    def _joy_loop(self) -> None:
+        """Leva o motor até a velocidade pedida em rampa curta: sai e para sem tranco."""
+        dt = 0.04
+        while not self.quit.wait(dt):
+            if not self.joy_on:
+                continue
+            with self.lock:
+                if not self.joy_on or self.ptz is None:
+                    self.joy_on = False
+                    continue
+                goal = self.joy_goal if time.monotonic() - self.joy_t < 0.5 else (0.0, 0.0, 0.0)
+                now = self.joy_now
+                top = max(0.1, self.cfg["joy_max"])
+                stop = not any(goal)
+                for part, lim in (((0, 1), top * dt / (0.22 if stop else 0.40)), ((2,), dt / (0.25 if stop else 0.5))):
+                    d = [goal[i] - now[i] for i in part]
+                    k = min(1.0, lim / max(1e-9, math.hypot(*d)))
+                    for i, v in zip(part, d):
+                        now[i] += k * v
+                if stop and max(map(abs, now)) < 0.02:
+                    self.joy_on = False
+                    now[:] = [0.0, 0.0, 0.0]
+                self.ptz.set_velocity(*now)
 
     @staticmethod
     def _num(v, lim: float = 1.0) -> float:
@@ -155,12 +220,25 @@ class Engine:
             self.pilot.reset()
 
     def do_framing(self, a) -> None:
-        self.params.framing = FRAMINGS[a["v"]]
-        self.cfg["framing"] = a["v"]
-        self.cfg["params"].pop("framing", None)
-        self.params.zoom_auto = True
-        self.cfg["params"].pop("zoom_auto", None)
+        v = a["v"]
+        size, x, y = self.cfg["my_framing"] or (0.8, 0.0, 0.0) if v == "meu" else (FRAMINGS[v], 0.0, 0.0)
+        set_params(self.params, dict(framing=size, offset_x=x, offset_y=y, zoom_auto=True))
+        self.cfg["framing"] = v
+        for k in ("framing", "offset_x", "offset_y", "zoom_auto"):
+            self.cfg["params"].pop(k, None)
         self.cfg.save()
+
+    def do_frame_now(self, a) -> None:
+        """Grava como a pessoa está na tela agora; o automático passa a manter assim."""
+        with self.lock:
+            t = self._next()
+            if t is None or not t.size:
+                raise RuntimeError("Não estou vendo a pessoa. Enquadre-a primeiro")
+            size = clamp(t.size, *LIMITS["framing"])
+            self.cfg["my_framing"] = [round(float(size), 3), round(float(clamp(t.x - 0.5, *LIMITS["offset_x"])), 3),
+                                      round(float(clamp(t.y - eye_line(size), *LIMITS["offset_y"])), 3)]
+        self.do_framing({"v": "meu"})
+        self.say("Enquadramento gravado como “Meu”")
 
     def do_style(self, a) -> None:
         set_params(self.params, STYLES[a["v"]])
@@ -171,14 +249,14 @@ class Engine:
 
     def do_params(self, a) -> None:
         vals = dict(a["v"])
-        if "joy_speed" in vals:
-            self.cfg["joy_speed"] = clamp(self._num(vals.pop("joy_speed"), 9), 0.15, 1.5)
+        if "joy_max" in vals:
+            self.cfg["joy_max"] = clamp(self._num(vals.pop("joy_max")), 0.05, 1.0)
         before = vars(self.params).copy()
         set_params(self.params, vals)
         for k, v in vars(self.params).items():
             if k in vals:
                 self.cfg["params"][k] = v
-        if "framing" in vals and before["framing"] != self.params.framing:
+        if any(k in vals and before[k] != getattr(self.params, k) for k in ("framing", "offset_x", "offset_y")):
             self.cfg["framing"] = ""
         if any(k in vals for k in STYLES["natural"]):
             self.cfg["style"] = ""
@@ -191,7 +269,7 @@ class Engine:
         self.cfg["style"] = self.cfg["style"] or "natural"
         set_params(self.params, vars(Params()))
         set_params(self.params, STYLES[self.cfg["style"]])
-        self.params.framing = FRAMINGS[self.cfg["framing"]]
+        self._base_framing()
         self.cfg.save()
 
     # ---- posições salvas (presets da própria câmera)
@@ -214,7 +292,7 @@ class Engine:
         if not 0 <= i < len(pos):
             raise RuntimeError("Essa posição ainda não foi salva")
         with self.lock:
-            self.mode, self.want_target = "manual", False
+            self.mode, self.want_target, self.joy_on = "manual", False, False
             self.cam_model.pause(time.monotonic() + 6)
             ptz.goto(pos[i]["token"])
 
@@ -340,7 +418,7 @@ class Engine:
             notice=msg if now - t < 6 else "",
             waiting=self.want_target, target=T is not None, next=self._next() is not None, people=len(self.tracker.visible()),
             detector=det.device_name if det else "", cpu=bool(det) and det.device == "cpu",
-            fps=round(self.fps, 1), params=vars(self.params), joy_speed=self.cfg["joy_speed"],
+            fps=round(self.fps, 1), params=vars(self.params), joy_max=self.cfg["joy_max"], my_framing=self.cfg["my_framing"] is not None,
             framing=self.cfg["framing"], style=self.cfg["style"],
             positions=[p["name"] for p in self.positions],
             profiles=self.profiles, lan=self.cfg["lan"], invert=self.ptz.invert if self.ptz else [False] * 3,
@@ -348,6 +426,14 @@ class Engine:
             | {"has_password": bool(cam["password"])},
             health=self.health(now),
         )
+
+    def diagnostic(self) -> str:
+        """Últimos 10 minutos em números (sem imagem, IP ou senha), para entender um defeito."""
+        head = ("t,modo,estado,pessoas,alvo,x,y,vx,tamanho,sumido,pan,tilt,zoom,cam_dx,cam_dy,cam_s,medido,"
+                "ganho_pan,ganho_tilt,ganho_zoom,atraso,minima,fps")
+        p = vars(self.params)
+        return "\n".join(["# " + " ".join(f"{k}={v}" for k, v in p.items()), head,
+                          *(",".join(map(str, r)) for r in list(self.diag))])
 
     def health(self, now) -> list:
         if self.phase != "ok":
@@ -471,7 +557,7 @@ class Engine:
                 if frame is None:
                     self._no_video(src, now)
                     continue
-                self.phase, self.error = "ok", ""
+                self.phase, self.error, self.jpg_live = "ok", "", now
                 self._step(frame, now, now - last)
                 last = now
                 time.sleep(max(0.0, 1 / MAX_FPS - (time.monotonic() - t0)))
@@ -488,6 +574,10 @@ class Engine:
             if self.mode == "auto" and self.ptz:
                 self.ptz.stop()         # sem imagem não se mexe às cegas
                 self.pilot.reset()
+        last = max(self.jpg_live, getattr(self, "opened_t", now))
+        if now - last > 25:                 # o leitor de vídeo pode ter travado: refaz tudo
+            self.say("Vídeo parado; reconectando")
+            self._connect.set()
         if now - getattr(self, "opened_t", now) > 6 or self.phase == "ok":
             self.phase = "sem_video"
             self.error = "O vídeo da câmera não está chegando. Tentando de novo…"
@@ -496,13 +586,12 @@ class Engine:
         self.fps = 0.9 * self.fps + 0.1 / max(dt, 1e-3) if self.fps else 10.0
         det = self.detector or self.yolo
         people = det.detect(frame) if det else []
-        shift = self.ego.update(frame, people)
         m = self.cam_model
         with self.lock:
             if self.ptz is None:
                 return
+            shift = m.motion(self.ego, frame, people, now, dt)
             self.tracker.update(people, shift, now, frame)
-            m.observe(now, dt, shift)
             for i, name in enumerate(("horizontal", "vertical", "do zoom")):
                 if m.flipped[i]:
                     self._flip(i)
@@ -524,7 +613,12 @@ class Engine:
             else:
                 self.out_state = "manual"
                 self.seen_hist.clear()
-        if self.viewers > 0 and now - self.jpg_t > 0.095:
+        T, u = self.tracker.target, m.cmd_at(now)
+        self.diag.append((round(now, 2), self.mode, self.out_state, len(people), *(
+            (T.id, round(T.x, 3), round(T.y, 3), round(T.vx, 3), round(T.size or 0, 2), round(now - T.seen, 1))
+            if T else ("",) * 6), *u, *(round(float(v), 4) for v in (shift.dx, shift.dy, shift.s)), int(shift.ok),
+            *(round(float(v), 2) for v in (*m.gain, m.lag, m.floor[0], self.fps))))
+        if now - self.view_t < 3 and now - self.jpg_t > 0.095:
             self.jpg_t = now
             self._publish(frame)
 

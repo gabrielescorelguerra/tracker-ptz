@@ -18,7 +18,8 @@ DEFAULT = {
     "params": {},
     "framing": "corpo",
     "style": "natural",
-    "joy_speed": 0.6,
+    "joy_max": 0.35,            # fração da velocidade máxima do motor
+    "my_framing": None,         # [tamanho, lado, altura] gravado pelo operador
     "invert": [False, False, False],
     "lag": None,
     "positions": [],            # [{"name": "Púlpito", "token": "3"}]

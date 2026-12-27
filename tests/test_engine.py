@@ -63,7 +63,57 @@ def test_joystick_ignores_late_messages(app):
     app.do({"a": "joy", "x": 1, "n": 10, "id": "a"})
     app.do({"a": "joy", "x": 0, "n": 12, "id": "a"})
     app.do({"a": "joy", "x": 1, "n": 11, "id": "a"})
-    assert app.ptz._target == (0, 0, 0)
+    assert app.joy_goal == (0, 0, 0)
+
+
+def test_joystick_ramp_and_diagonal(app):
+    sent, real = [], app.ptz.set_velocity
+    app.ptz.set_velocity = lambda *u: (sent.append(u), real(*u))
+    for _ in range(14):
+        app.do({"a": "joy", "x": 0.7, "y": 0.7})
+        time.sleep(0.06)
+    top = app.cfg["joy_max"]
+    steps = [abs(b[0] - a[0]) for a, b in zip([(0, 0, 0)] + sent, sent)]
+    assert max(steps) < 0.25 * top                          # sai sem tranco
+    p, t = sent[-1][:2]
+    ratio = app.joy_scale[1]
+    assert p > 0.4 * top and t / p == pytest.approx(ratio, rel=0.05)    # direção da mão
+    n = len(sent)
+    app.do({"a": "joy"})
+    assert wait(lambda: not app.joy_on, 1) and sent[-1] == (0, 0, 0)
+    assert len(sent) - n < 12                               # para rápido, em rampa
+
+
+def test_joystick_same_speed_every_time(app):
+    app.cam_model.learned = [False] * 3
+    app.joy_scale = app._joy_calib()
+    a = app._joy_curve(1, 0, 0)
+    app.cam_model.gain = [0.4, 0.4, 0.3]
+    app.joy_scale = app._joy_calib()
+    assert app._joy_curve(1, 0, 0) == a and a[0] == app.cfg["joy_max"]
+
+
+def test_record_my_framing(app):
+    assert wait(lambda: app._next() is not None)
+    app.do({"a": "frame_now"})
+    s = app.state()
+    assert s["framing"] == "meu" and s["params"]["framing"] == app.cfg["my_framing"][0]
+
+
+def test_image_recovers_after_viewer_pause(app):
+    get = lambda n: app.req("GET", f"/frame?n={n}")
+    assert wait(lambda: get(-1)[0] == 200)
+    time.sleep(3.5)                     # doca escondida: ninguém pede imagem
+    n = app.jpg_n
+    code, jpg = get(n)
+    assert code == 200 and jpg[:2] == b"\xff\xd8" and app.jpg_n > n
+
+
+def test_diagnostic_has_no_secrets(app):
+    assert wait(lambda: len(app.diag) > 5)
+    app.cfg["camera"].update(password="segredo", host="10.9.9.9")
+    text = app.req("GET", "/diagnostico.csv")[1].decode()
+    assert "segredo" not in text and "10.9.9.9" not in text and text.count("\n") > 3
 
 
 def test_positions(app):
@@ -97,7 +147,7 @@ def test_rename_and_reset(app):
     app.do({"a": "params", "v": {"speed": 1.1, "offset_x": 0.2}})
     app.do({"a": "padrao"})
     s = app.state()
-    assert s["params"]["offset_x"] == 0 and s["params"]["speed"] == 0.45 and s["style"] == "natural"
+    assert s["params"]["offset_x"] == 0 and s["params"]["speed"] == 0.26 and s["style"] == "natural"
 
 
 def test_web_security(app):

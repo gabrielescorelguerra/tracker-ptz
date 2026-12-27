@@ -35,13 +35,14 @@ class Params:
     framing: float = 0.80       # altura do corpo inteiro / altura do quadro (>1 = corta o corpo)
     offset_x: float = 0.0       # desloca o alvo no quadro (+ direita)
     offset_y: float = 0.0       # (+ mais baixo)
-    smooth: float = 0.60        # 0 ágil .. 1 bem macio
-    speed: float = 0.45         # velocidade máxima (quadros/s)
-    deadzone: float = 0.07      # quanto ele pode andar sem a câmera reagir
-    reaction: float = 0.35      # s
-    human: float = 0.35         # variação humana na reação e no ritmo
+    smooth: float = 0.70        # 0 ágil .. 1 bem macio
+    speed: float = 0.26         # velocidade máxima (quadros/s)
+    deadzone: float = 0.11      # quanto ele pode andar sem a câmera reagir
+    reaction: float = 0.40      # s
+    human: float = 0.25         # variação humana na reação e no ritmo
     zoom_auto: bool = True
     lost_wide: bool = True      # se perder: espera parada e depois abre o plano
+    lost_search: bool = False   # depois de abrir, varre em volta
     lost_wait: float = 5.0      # s
 
 LIMITS = dict(framing=(0.3, 3.0), offset_x=(-0.3, 0.3), offset_y=(-0.25, 0.25), smooth=(0, 1),
@@ -51,9 +52,9 @@ LIMITS = dict(framing=(0.3, 3.0), offset_x=(-0.3, 0.3), offset_y=(-0.25, 0.25), 
 FRAMINGS = {"geral": 0.45, "corpo": 0.80, "meio": 1.45, "peito": 2.3}
 
 STYLES = {
-    "suave": dict(smooth=0.85, speed=0.28, deadzone=0.10, reaction=0.60, human=0.35),
-    "natural": dict(smooth=0.60, speed=0.45, deadzone=0.07, reaction=0.35, human=0.35),
-    "agil": dict(smooth=0.25, speed=0.85, deadzone=0.045, reaction=0.12, human=0.10),
+    "suave": dict(smooth=0.90, speed=0.16, deadzone=0.14, reaction=0.70, human=0.25),
+    "natural": dict(smooth=0.70, speed=0.26, deadzone=0.11, reaction=0.40, human=0.25),
+    "agil": dict(smooth=0.35, speed=0.50, deadzone=0.07, reaction=0.15, human=0.10),
 }
 
 
@@ -70,7 +71,7 @@ def set_params(p: Params, values: dict) -> None:
 
 def eye_line(framing: float) -> float:
     """Altura dos olhos no quadro que dá um enquadramento bonito para cada plano."""
-    return float(np.interp(framing, [0.45, 0.80, 1.45, 2.3], [0.33, 0.18, 0.28, 0.36]))
+    return float(np.interp(framing, [0.45, 0.80, 1.45, 2.3], [0.33, 0.17, 0.23, 0.31]))
 
 
 # ------------------------------------------------------------------ modelo da câmera
@@ -78,7 +79,7 @@ def eye_line(framing: float) -> float:
 class CameraModel:
     """Aprende ganho (quadros/s por unidade), atraso e menor velocidade que move a câmera."""
 
-    PRIOR = (0.75, 0.90, 0.45)      # pan, tilt, zoom (log-escala/s) — chute inicial
+    PRIOR = (2.0, 2.0, 0.6)         # pan, tilt, zoom (log-escala/s) — supõe câmera forte: começa devagar
     LAGS = np.arange(0.0, 1.45, 0.05)
 
     def __init__(self) -> None:
@@ -94,6 +95,7 @@ class CameraModel:
         self.still = [0.0, 0.0, 0.0]
         self.moved = [0.0, 0.0, 0.0]
         self.votes = [0, 0, 0]
+        self.refused = 0
         self.last_fit = 0.0
         self.pause_until = -1e9
 
@@ -126,13 +128,59 @@ class CameraModel:
                 break
         return tuple(out)
 
+    def idle(self, now: float, axis: Optional[int] = None) -> bool:
+        """Nenhum movimento pedido há tempo de sobra para ela ter parado."""
+        if now < self.pause_until:
+            return False
+        a = now - self.lag - 0.9
+        mov = (lambda u: any(u)) if axis is None else (lambda u: bool(u[axis]))
+        for ts, u in reversed(self.cmds):
+            if mov(u):
+                return False
+            if ts <= a:
+                break
+        return True
+
+    def predict(self, now: float, dt: float) -> Shift:
+        """Deslocamento esperado da imagem pelos comandos. Serve quando não dá para medir
+        (plateia cobrindo o fundo, cenário liso)."""
+        u = self.cmd_at(now - self.lag - dt / 2)
+        return Shift(-u[0] * self.gain[0] * dt, u[1] * self.gain[1] * dt, math.exp(u[2] * self.gain[2] * dt), False)
+
+    def motion(self, ego, frame, people, now: float, dt: float) -> Shift:
+        """Movimento da câmera neste quadro: medido no fundo, conferido com os comandos."""
+        guess = self.predict(now, dt)
+        sh = ego.update(frame, people, self.idle(now), self.idle(now, 2), guess)
+        if sh.ok and not self._plausible(sh, now, dt):
+            self.refused += 1
+            if self.refused < 60:
+                return guess
+            self.learned = [False] * 3          # insiste em não bater: o modelo é que está errado
+            self.obs.clear()
+        self.refused = max(0, self.refused - 1) if sh.ok else self.refused
+        self.observe(now, dt, sh)
+        return sh if sh.ok else guess
+
+    def _plausible(self, sh: Shift, now: float, dt: float) -> bool:
+        if now < self.pause_until or not (self.learned[0] and self.lag_learned):
+            return True
+        us = [self.cmd_at(now - self.lag - 0.4)] + [u for ts, u in self.cmds
+                                                    if now - self.lag - 0.4 < ts <= now - self.lag + 0.25]
+        for i, v in ((0, -sh.dx / dt), (1, sh.dy / dt)):
+            if not self.learned[i]:
+                continue
+            r = [u[i] * self.gain[i] for u in us]
+            if not 1.8 * min(0, *r) - 0.07 <= v <= 1.8 * max(0, *r) + 0.07:
+                return False
+        return True
+
     def observe(self, now: float, dt: float, sh: Shift) -> None:
         if not sh.ok or dt <= 0 or dt > 0.5:
             return
         self.mag = clamp(self.mag * sh.s, 0.02, 50)
         # zoom muda quanto cada grau vale em quadros: o ganho acompanha a escala medida
-        self.gain[0] = clamp(self.gain[0] * sh.s, 0.02, 12)
-        self.gain[1] = clamp(self.gain[1] * sh.s, 0.02, 12)
+        self.gain[0] = clamp(self.gain[0] * sh.s, 0.02, 60)
+        self.gain[1] = clamp(self.gain[1] * sh.s, 0.02, 60)
         # fundo indo pra esquerda = câmera indo pra direita; fundo descendo = câmera subindo
         rate = (-sh.dx / dt, sh.dy / dt, math.log(sh.s) / dt)
         if now < self.pause_until:
@@ -151,17 +199,20 @@ class CameraModel:
             us = [u[i] for u in win]
             lo = min(us, key=abs)
             same = min(us) * max(us) > 0
-            if not same or abs(lo) * self.gain[i] < 0.02:
+            if not same or abs(lo) * self.gain[i] < 0.04:
                 self.still[i] = 0.0
-            elif abs(rate[i]) > 0.012:
+            elif abs(rate[i]) > 0.15 * abs(lo) * self.gain[i]:
                 self.still[i] = 0.0
                 self.moved[i] = self.floor[i]       # com esta mínima ela anda: confirmada
             else:
                 self.still[i] += dt
-                if self.still[i] > 0.35:
+                if self.still[i] > 0.8:
                     self.still[i] = 0.0
-                    self.floor[i] = max(self.floor[i], abs(lo)) + 0.03
-                    if self.floor[i] > 0.35:        # nem assim: é fim de curso, não lentidão
+                    if not self.learned[i]:     # ainda não a conheço: deve ser mais fraca do que supus
+                        self.gain[i] = max(0.7 * self.gain[i], 0.3 * self.mag)
+                        continue
+                    self.floor[i] = max(self.floor[i], abs(lo)) + 0.02
+                    if self.floor[i] > 0.15:        # nem assim: é fim de curso, não lentidão
                         self.floor[i] = self.moved[i]
 
     def _fit(self, now: float) -> None:
@@ -214,7 +265,7 @@ class CameraModel:
             if corr < 0.6 or g <= 0:
                 continue
             g = g * self.mag if i < 2 else g
-            g = clamp(g, 0.03, 10)
+            g = clamp(g, 0.03, 60)
             self.gain[i] = g if not self.learned[i] else 0.7 * self.gain[i] + 0.3 * g
             self.learned[i] = True
 
@@ -228,7 +279,7 @@ class CameraModel:
         """Velocidade desejada (quadros/s) -> comando -1..1, respeitando a mínima da câmera."""
         u = rate / self.gain[i]
         f = self.floor[i]
-        if abs(u) < max(0.012, 0.45 * f):
+        if abs(u) < max(0.004, 0.45 * f):
             return 0.0
         return clamp(math.copysign(max(abs(u), f), u), -1.0, 1.0)
 
@@ -244,7 +295,7 @@ class _Axis:
     def gate(self, err: float, vel: float, dz: float, reaction: float, human: float, dt: float) -> bool:
         a = abs(err)
         if self.on:
-            if a < 0.25 * dz and abs(vel) < 0.04:
+            if a < 0.3 * dz and abs(vel) < 0.05:
                 self.t += dt
                 if self.t > 0.25:
                     self.on, self.t = False, 0.0
@@ -290,6 +341,7 @@ class Autopilot:
         self.opened = self.sweep_t = 0.0
         self.sweep, self.leg = 1.0, 0.0
         self.chase = False
+        self.out = [0.0, 0.0]
 
     def step(self, now: float, dt: float, t: Optional[Track], p: Params, zoomed: float = 1.0,
              max_scale: float = 1.0) -> Output:
@@ -302,7 +354,7 @@ class Autopilot:
         out = Output()
 
         # Saiu pela lateral: leva a câmera até o ponto do cenário onde ele foi visto.
-        chase = t is not None and gone < 1.6 and (self.chase or not 0.15 < t.x < 0.85)
+        chase = t is not None and gone < 1.0 and (self.chase or not 0.12 < t.x < 0.88)
         self.chase = chase and gone > 0
         if t is None or (gone > 0.45 and not chase):
             # Perdeu: freia. Nada de sair correndo atrás de palpite.
@@ -316,7 +368,7 @@ class Autopilot:
                     if p.zoom_auto and zoomed > 0.33 and self.opened < 8:
                         self.opened += dt
                         out.state, want_z = "abrindo", -0.16
-                    else:
+                    elif p.lost_search:
                         out.state, want_x = "procurando", self._search(t, dt)
             self._zoom(want_z, dt)
             rx, ry = self.x.slew(want_x, max(acc, 0.8) if not want_x else 0.1, dt), self.y.slew(0, max(acc, 0.8), dt)
@@ -334,26 +386,28 @@ class Autopilot:
         goal_y = clamp(eye_line(cur) + p.offset_y, 0.08, 0.85)
 
         # Onde ele vai estar quando ESTE comando fizer efeito.
-        vx, vy = t.vx, t.vy
+        # Só conta como "andando" acima de um limiar: balanço do corpo e ruído da detecção não movem
+        # a câmera. O limiar cresce no plano fechado, onde qualquer gesto ocupa mais tela.
+        th = 0.05 * clamp(cur / 0.8, 1.0, 2.5)
+        walk = lambda v: v * clamp((abs(v) - th) / th, 0, 1)
+        vx, vy = walk(t.vx), walk(t.vy)
         ex = t.x + vx * m.lag - px - goal_x
         ey = t.y + 0.5 * vy * m.lag + py - goal_y
-        dz = p.deadzone
+        dz = p.deadzone * clamp(cur / 1.2, 1.0, 1.35)
         dzy = dz * 1.15
         onx = self.x.gate(ex, vx, dz, p.reaction, p.human, dt)
         ony = self.y.gate(ey, vy, dzy, p.reaction, p.human, dt)
 
         k = lerp(2.6, 1.1, p.smooth)
-        # só acompanha a velocidade dele quando anda de verdade (não balanço do corpo)
-        ff = lambda v: v * clamp((abs(v) - 0.03) / 0.05, 0, 1)
         # se ele anda mais rápido que a velocidade máxima, a câmera precisa acompanhar
-        top = max(vmax, min(1.2, 1.3 * abs(vx)))
+        top = max(vmax, min(2.0 * vmax, 1.25 * abs(vx)))
         acc *= clamp(abs(vx) / max(0.15, vmax), 1.0, 2.5)
-        wx = clamp(ff(vx) + self._approach(ex, k, acc), -top, top) if onx else 0.0
-        wy = clamp(-0.6 * ff(vy) - self._approach(ey, k, acc), -vmax, vmax) if ony else 0.0
+        wx = clamp(vx + self._approach(ex, k, acc), -top, top) if onx else 0.0
+        wy = clamp(-0.6 * vy - self._approach(ey, k, acc), -vmax, vmax) if ony else 0.0
         # quase perdendo pela lateral: libera mais velocidade
         if onx and (t.x < 0.12 or t.x > 0.88) and ex * wx > 0:
-            wx = clamp(wx * 1.5, -1.5 * top, 1.5 * top)
-            acc *= 1.5
+            wx = clamp(wx * 1.3, -1.3 * top, 1.3 * top)
+            acc *= 1.3
         rx, ry = self.x.slew(wx, acc, dt), self.y.slew(wy, acc, dt)
 
         # ---- zoom: raro, lento e decidido (nunca "respirando")
@@ -364,8 +418,8 @@ class Autopilot:
                 if abs(ez) < 0.05 or ez * self.z_dir < 0:
                     self.z_on, self.z_t = False, 0.0
             else:
-                self.z_t = self.z_t + dt if abs(ez) > 0.22 else 0.0
-                if self.z_t > 1.2 and self.follow_t > 1.5:
+                self.z_t = self.z_t + dt if abs(ez) > 0.28 else 0.0
+                if self.z_t > 2.0 and self.follow_t > 1.5:
                     self.z_on, self.z_dir = True, math.copysign(1, ez)
             if self.z_on:
                 want_z = clamp(0.8 * ez, -0.22, 0.22)
@@ -404,6 +458,13 @@ class Autopilot:
         # ritmo de mão: varia de leve a velocidade, sem nunca inverter
         self.pace = 0.96 * self.pace + self.rng.gauss(0, 0.02 * human)
         k = 1 + clamp(self.pace, -0.15, 0.15)
-        out.pan, out.tilt = m.command(0, rx * k), m.command(1, ry * k)
+        for i, rate in enumerate((rx * k, ry * k)):
+            u = m.command(i, rate)
+            if not m.learned[i]:
+                u = clamp(u, -0.25, 0.25)       # câmera ainda desconhecida: com cuidado
+            # o que vai para o motor nunca dá salto, mesmo se o modelo da câmera mudar
+            lim = 0.12
+            self.out[i] = 0.0 if u == 0 else clamp(u, self.out[i] - lim, self.out[i] + lim)
+        out.pan, out.tilt = self.out
         out.zoom = m.command(2, self.z_rate)
         return out

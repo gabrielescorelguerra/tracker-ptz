@@ -163,7 +163,7 @@ class PTZBase:
 
     def _differs(self, tgt) -> bool:
         for a, b in zip(tgt, self._sent):
-            if (a == 0) != (b == 0) or a * b < 0 or abs(a - b) > max(0.012, 0.08 * abs(b)):
+            if (a == 0) != (b == 0) or a * b < 0 or abs(a - b) > max(0.008, 0.06 * abs(b)):
                 return True
         return False
 

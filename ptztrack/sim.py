@@ -25,7 +25,9 @@ class VirtualCamera:
 
     def __init__(self, view: float = 0.4, max_mag: float = 8.0, gain=(0.75, 0.9, 0.45),
                  lag: float = 0.35, inertia: float = 0.12, min_speed: float = 0.0,
-                 invert_pan: bool = False, x: float = 0.5, y: float = 0.5, aspect_fix: float = 1.0) -> None:
+                 invert_pan: bool = False, x: float = 0.5, y: float = 0.5, aspect_fix: float = 1.0,
+                 steps: int = 0) -> None:
+        self.steps = steps                  # motores reais têm uns 20 degraus de velocidade
         self.view, self.max_mag, self.gain = view, max_mag, gain
         self.lag, self.inertia, self.min_speed = lag, inertia, min_speed
         self.inv = -1 if invert_pan else 1
@@ -52,6 +54,8 @@ class VirtualCamera:
         a = 1 - math.exp(-dt / max(self.inertia, 1e-3))
         for i in range(3):
             want = self.u[i] if abs(self.u[i]) >= self.min_speed else 0.0
+            if self.steps and want:
+                want = math.copysign(max(1, round(abs(want) * self.steps)) / self.steps, want)
             self.v[i] += a * (want - self.v[i])
         w, h = self.view, self.view * self.afix       # velocidade angular não depende do zoom
         self.x += self.inv * self.v[0] * self.gain[0] * w * dt
@@ -116,7 +120,8 @@ class StageWorld:
 
     ASPECT = 2.2
 
-    def __init__(self, people: int = 3, seed: int = 0, speed: float = 0.035, **cam) -> None:
+    def __init__(self, people: int = 3, seed: int = 0, speed: float = 0.035, screen: bool = False, **cam) -> None:
+        self.screen, self.t = screen, 0.0   # telão com imagem em movimento atrás do altar
         self.rng = random.Random(seed)
         cam.setdefault("aspect_fix", self.ASPECT * 9 / 16)
         self.cam = VirtualCamera(y=0.62, **cam)
@@ -148,6 +153,7 @@ class StageWorld:
 
     def step(self, dt) -> None:
         self.cam.step(dt)
+        self.t += dt
         for p in self.people:
             p.step(dt)
 
@@ -159,6 +165,12 @@ class StageWorld:
     def frame(self):
         im = self.background().copy()
         H, W = im.shape[:2]
+        if self.screen:
+            x0, x1, y0, y1 = int(.30 * W), int(.62 * W), int(.30 * H), int(.62 * H)
+            tex = np.random.default_rng(3).integers(40, 230, (16, 60, 3), np.uint8)
+            tex = cv2.resize(tex, ((x1 - x0) * 3, y1 - y0), interpolation=cv2.INTER_CUBIC)
+            off = int((self.t * 0.12 * W) % ((x1 - x0) * 2))
+            im[y0:y1, x0:x1] = tex[:, off:off + x1 - x0]
         for p in reversed(self.people):
             if p.hidden:
                 continue

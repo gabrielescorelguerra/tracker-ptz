@@ -196,7 +196,20 @@ class EgoMotion:
     def reset(self) -> None:
         self.prev = None
 
-    def update(self, frame, boxes: list[Person]) -> Shift:
+    def update(self, frame, boxes: list[Person], idle: bool = False, zoom_idle: bool = False,
+               expect: Optional[Shift] = None) -> Shift:
+        """idle: nada foi pedido à câmera há tempo suficiente, então ela está parada.
+        expect: movimento previsto pelos comandos; desempata quando há telão ou plateia mexendo."""
+        sh = self._measure(frame, boxes, Shift() if idle else expect)
+        w = self.width
+        small = abs(sh.dx) * w < 1.0 and abs(sh.dy) * w < 1.0 and abs(sh.s - 1) < 0.006
+        if idle and (small or not sh.ok):
+            return Shift(0.0, 0.0, 1.0, True)
+        if sh.ok and zoom_idle and abs(sh.s - 1) < 0.01:
+            sh.s = 1.0                              # sem isto o ruído se acumula durante o culto
+        return sh
+
+    def _measure(self, frame, boxes, expect) -> Shift:
         h0, w0 = frame.shape[:2]
         w, h = self.width, max(16, int(round(self.width * h0 / w0)))
         gray = cv2.cvtColor(cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
@@ -209,23 +222,49 @@ class EgoMotion:
             mx, my = 0.15 * b.w, 0.04 * b.h
             cv2.rectangle(mask, (int((b.x1 - mx) * w), int((b.y1 - my) * h)),
                           (int((b.x2 + mx) * w), int((b.y2 + my) * h)), 0, -1)
-        pts = cv2.goodFeaturesToTrack(prev, 160, 0.01, 7, mask=mask)
-        if pts is None or len(pts) < 8:
+        # pontos espalhados pela imagem: senão um telão brilhante fica com todos
+        eig = cv2.cornerMinEigenVal(cv2.GaussianBlur(prev, (3, 3), 0), 5)
+        eig[mask == 0] = 0
+        eig[(eig < cv2.dilate(eig, np.ones((7, 7)))) | (eig < 1.5e-4)] = 0
+        eig[:6], eig[-6:], eig[:, :6], eig[:, -6:] = 0, 0, 0, 0
+        pts = []
+        ch, cw = h // 4 + 1, w // 6 + 1
+        for y in range(0, h, ch):
+            for x in range(0, w, cw):
+                c = eig[y:y + ch, x:x + cw]
+                k = np.argpartition(c.ravel(), -9)[-9:] if c.size > 9 else np.arange(c.size)
+                k = k[c.ravel()[k] > 0]
+                pts += [(x + i % c.shape[1], y + i // c.shape[1]) for i in k]
+        if len(pts) < 8:
             return Shift()
+        pts = np.float32(pts).reshape(-1, 1, 2)
         nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev, gray, pts, None, winSize=(17, 17), maxLevel=4)
         back, st2, _ = cv2.calcOpticalFlowPyrLK(gray, prev, nxt, None, winSize=(17, 17), maxLevel=4)
         good = (st.ravel() == 1) & (st2.ravel() == 1) & (np.abs(back - pts).reshape(-1, 2).max(1) < 0.8)
-        if good.sum() < 8:
-            return Shift()
         a, b = pts.reshape(-1, 2)[good], nxt.reshape(-1, 2)[good]
-        m, inl = cv2.estimateAffinePartial2D(a, b, method=cv2.RANSAC, ransacReprojThreshold=1.2)
-        if m is None or inl.sum() < 8 or inl.mean() < 0.35:
+        n = len(a)
+        found = []
+        for _ in range(3):                  # até 3 movimentos diferentes na mesma imagem
+            if len(a) < 8:
+                break
+            m, inl = cv2.estimateAffinePartial2D(a, b, method=cv2.RANSAC, ransacReprojThreshold=1.0)
+            if m is None:
+                break
+            inl = inl.ravel() == 1
+            s = math.hypot(m[0, 0], m[1, 0])
+            c = m @ np.array([w / 2, h / 2, 1.0])
+            if inl.sum() >= 8 and 0.7 < s < 1.4 and abs(m[1, 0]) < 0.05:
+                found.append((inl.sum() / n, Shift(float(c[0] / w - 0.5), float(c[1] / h - 0.5), s, True)))
+            a, b = a[~inl], b[~inl]
+        if not found or found[0][0] < 0.35 and len(found) < 2:
             return Shift()
-        s = math.hypot(m[0, 0], m[1, 0])
-        if not 0.7 < s < 1.4:
-            return Shift()
-        c = m @ np.array([w / 2, h / 2, 1.0])
-        return Shift(float(c[0] / w - 0.5), float(c[1] / h - 0.5), s, True)
+        share, best = found[0]
+        if expect is not None:
+            far = lambda q: math.hypot(q.dx - expect.dx, q.dy - expect.dy) * w + abs(q.s - expect.s) * w / 2
+            for sh2, q in found[1:]:
+                if sh2 > max(0.15, 0.3 * share) and far(q) + 0.5 < 0.6 * far(best):
+                    share, best = sh2, q
+        return best
 
 
 # ------------------------------------------------------------------ rastreio
@@ -245,6 +284,7 @@ class Track:
     odd: int = 0                    # quadros seguidos sem parecer a mesma pessoa
     hits: int = 1
     recent_sizes: list = field(default_factory=list)
+    ref: Optional[list] = None      # [altura do corpo, altura dos olhos] de quando estava sem ninguém encostado
 
 
 class SceneTracker:
@@ -314,6 +354,9 @@ class SceneTracker:
         for t in self.tracks:
             for j, p in enumerate(people):
                 c = self._cost(t, p)
+                if (c is not None and t is self.target and now - t.seen > 0.25 and t.hist
+                        and clothes_dist(t.hist, p.hist) > 0.45):
+                    c = None        # sumiu atrás de alguém: não adota quem ficou na frente
                 if c is not None:
                     # quando dois viram uma caixa só, ela é de quem já estava à vista (o da
                     # frente); na dúvida, do alvo
@@ -377,6 +420,8 @@ class SceneTracker:
         p.x1 += mx; p.x2 += mx; p.y1 += my; p.y2 += my
         t.x, t.y = sh.pt(t.x, t.y)
         t.x += mx; t.y += my
+        if t.ref:
+            t.ref = [t.ref[0] * sh.s, sh.pt(0.5, t.ref[1])[1]]
         if t.size:
             t.size *= sh.s
             t.recent_sizes = [v * sh.s for v in t.recent_sizes]
@@ -396,7 +441,12 @@ class SceneTracker:
         look = clothes_dist(t.hist, p.hist)
         if look > 0.6 and dist > 0.35:
             return None
-        return 0.8 * min(dist, 2.0) + 0.6 * (1 - iou) + 1.6 * look
+        # roupa igual não basta: quem está em outra profundidade do palco tem outro tamanho na
+        # imagem e os olhos em outra altura
+        body = 0.0
+        if t.ref and p.body_h:
+            body = max(0.0, abs(math.log(p.body_h / t.ref[0])) - 0.04) + 1.5 * max(0.0, abs(p.eye_y - t.ref[1]) / t.ref[0] - 0.03)
+        return 0.8 * min(dist, 2.0) + 0.6 * (1 - iou) + 1.6 * look + 2.5 * min(0.35, body)
 
     def _correct(self, t: Track, p: Person, dt: float, crowded: bool = False) -> None:
         gap = self.now - t.seen
@@ -416,6 +466,10 @@ class SceneTracker:
             t.recent_sizes = (t.recent_sizes + [p.body_h])[-15:]
             med = float(np.median(t.recent_sizes))
             t.size = med if not t.size else t.size + (1 - math.exp(-dt / 0.5)) * (med - t.size)
+        if p.body_h and not crowded:
+            k = 1 - math.exp(-dt / 1.2)
+            t.ref = [t.ref[0] + k * (p.body_h - t.ref[0]), t.ref[1] + k * (p.eye_y - t.ref[1])] if t.ref \
+                else [p.body_h, p.eye_y]
         if p.hist is not None:
             d = clothes_dist(t.hist, p.hist)
             t.odd = t.odd + 1 if d > 0.5 else 0
@@ -433,7 +487,7 @@ class SceneTracker:
         # Tolerâncias crescem com o tempo: ele pode ter andado, e a luz pode ter mudado.
         look_max = 0.34 + 0.16 * min(1.0, gone / 12.0)
         reach = 0.18 + 0.30 * gone if gone < 4 else 9.0
-        best, score = None, 1e9
+        best, score, second = None, 1e9, 1e9
         for t in self.visible():
             if (t.id in self.not_target and gone < 15) or t.id == old.id or t.hits < 3:
                 continue
@@ -447,7 +501,11 @@ class SceneTracker:
                 continue
             s = look * 2 + min(dist, 1.0)
             if s < score:
-                best, score = t, s
+                best, score, second = t, s, score
+            else:
+                second = min(second, s)
+        if best is not None and second - score < 0.08:
+            return              # dois parecidos: melhor esperar do que seguir a pessoa errada
         if best is not None:
             log.info("Alvo reencontrado após %.1fs", gone)
             best.hist = old.hist or best.hist

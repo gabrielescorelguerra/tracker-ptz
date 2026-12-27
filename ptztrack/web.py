@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import socket
+import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -88,35 +89,25 @@ def make_server(cfg, port: int = 8080) -> ThreadingHTTPServer:
                 return self._json(s)
             if path == "/ok.gif":
                 return self._send(PIXEL, "image/gif")
-            if path == "/video":
-                return self._video()
+            if path == "/frame":
+                return self._frame()
+            if path == "/diagnostico.csv":
+                return self._send(srv.engine.diagnostic().encode(), "text/csv; charset=utf-8",
+                                  extra=[("Content-Disposition", "attachment; filename=ptz-diagnostico.csv")])
             self._send(b"", "text/plain", 404)
 
-        def _video(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            self.connection.settimeout(5)
-            with srv.engine.jpg_cond:
-                srv.engine.viewers += 1
-            n = srv.engine.jpg_n
-            try:
-                while not srv.engine.quit.is_set():
-                    with srv.engine.jpg_cond:
-                        srv.engine.jpg_cond.wait_for(lambda: srv.engine.jpg_n != n, 2)
-                        if srv.engine.jpg_n == n:
-                            continue
-                        n, jpg = srv.engine.jpg_n, srv.engine.jpg
-                    self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                                     + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
-            except OSError:
-                pass
-            finally:
-                with srv.engine.jpg_cond:
-                    srv.engine.viewers -= 1
+        def _frame(self) -> None:
+            """Uma imagem por pedido, esperando uma mais nova que ?n=. Ao contrário de um fluxo
+            contínuo, não morre quando o OBS esconde a doca ou a rede engasga."""
+            e = srv.engine
+            n = int(parse_qs(urlparse(self.path).query).get("n", ["-1"])[0])
+            e.view_t = time.monotonic()
+            with e.jpg_cond:
+                e.jpg_cond.wait_for(lambda: e.jpg_n != n and e.jpg is not None, 1.5)
+                now, jpg = e.jpg_n, e.jpg
+            if now == n or jpg is None:
+                return self._send(b"", "image/jpeg", 204)
+            self._send(jpg, "image/jpeg", extra=[("X-N", str(now))])
 
         def do_POST(self) -> None:
             n = int(self.headers.get("Content-Length") or 0)
